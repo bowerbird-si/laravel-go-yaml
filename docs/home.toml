@@ -1,0 +1,63 @@
+tagline = "YAML parser, dumper, custom tags, anchors, aliases, dates, and linter for Go and Laravel for Go."
+lead = "Go port of symfony/yaml v8.2.1 with a zero-dependency core package, bounded alias expansion and nesting limits, local JSON Schema linting, and a Laravel for Go adapter. Tested against 235 PHP-generated parity fixtures."
+install = "go get github.com/bowerbird-si/laravel-go-yaml@latest"
+
+[[feature]]
+title = "Full symfony/yaml v8.2.1 parity"
+text = "Block and flow styles, literal and folded block scalars, anchors, aliases, merge keys, dates, built-in and custom tags, and all PARSE_* and DUMP_* flags verified against 235 PHP fixtures."
+
+[[feature]]
+title = "Zero-dependency core"
+text = "The root yaml package imports only the Go standard library and preserves ordered mappings, integer keys, binary bytes, and exact PHP float and timestamp formatting."
+
+[[feature]]
+title = "Bounded against untrusted input"
+text = "Default caps bound nesting depth, collection aliases, expanded nodes, total nodes, expanded bytes, and input size, with no arbitrary object instantiation."
+
+[[feature]]
+title = "Linting and local JSON Schema"
+text = "Lint strings, stdin, files, and directories in txt, json, github, or gitlab format with # $schema header resolution and local-only JSON Schema validation."
+
+[[feature]]
+title = "Laravel for Go adapter"
+text = "Register laravelyaml.New() for bounded YAML HTTP request/upload parsing, YAML attachment downloads, and the lint:yaml console command."
+
+[[feature]]
+title = "Fuzz-tested scanners"
+text = "Linear-time scanners without backtracking regular expressions, backed by Go fuzz targets and committed seed corpora."
+
+[[example]]
+title = "Parse and dump YAML"
+lang = "go"
+code = """
+doc := "service: billing\\nports:\\n  - 8080\\n  - 8443\\n"
+parsed, err := yaml.Parse(doc)
+if err != nil {
+	panic(err)
+}
+out, err := yaml.DumpWith(parsed, 2, 2)
+"""
+
+[[example]]
+title = "Custom tags and dates"
+lang = "go"
+code = """
+val, err := yaml.Parse(
+	"created: 2026-12-15T10:20:30+02:00\\nref: !env APP_URL\\n",
+	yaml.ParseDateTime|yaml.ParseCustomTags,
+)
+"""
+
+[[example]]
+title = "Laravel for Go integration"
+lang = "go"
+code = """
+app, err := laravel.New(laravel.Options{
+	Packages: []laravel.Package{
+		laravelyaml.New(func(cfg *laravelyaml.Config) {
+			cfg.DefaultIndent = 2
+			cfg.DumpFlags = yaml.DumpMultiLineLiteralBlock
+		}),
+	},
+})
+"""

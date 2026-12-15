@@ -1,0 +1,134 @@
+{
+    "format_version": 1,
+    "generated_by": {
+        "generator": "conformance/php/generate.php",
+        "php": "8.5.12",
+        "packages": {
+            "symfony/polyfill-ctype": "v1.37.0",
+            "symfony/yaml": "v8.2.1"
+        }
+    },
+    "group": "schema_header",
+    "cases": [
+        {
+            "id": "schema-header-yls-relative",
+            "op": "resolve_schema_header",
+            "input": "# yaml-language-server: $schema=schema.json\nkey: value\n",
+            "file": "/workspace/config/app.yaml",
+            "out": {
+                "ok": true,
+                "schema": "/workspace/config/schema.json"
+            }
+        },
+        {
+            "id": "schema-header-short-relative",
+            "op": "resolve_schema_header",
+            "input": "# $schema: ./schemas/config.json\nkey: value\n",
+            "file": "/workspace/config/app.yaml",
+            "out": {
+                "ok": true,
+                "schema": "/workspace/config/./schemas/config.json"
+            }
+        },
+        {
+            "id": "schema-header-none-lower",
+            "op": "resolve_schema_header",
+            "input": "# $schema: none\nkey: value\n",
+            "file": "/workspace/config/app.yaml",
+            "out": {
+                "ok": true,
+                "schema": "none"
+            }
+        },
+        {
+            "id": "schema-header-none-upper",
+            "op": "resolve_schema_header",
+            "input": "# yaml-language-server: $schema=NONE\nkey: value\n",
+            "file": "/workspace/config/app.yaml",
+            "out": {
+                "ok": true,
+                "schema": "none"
+            }
+        },
+        {
+            "id": "schema-header-https-passthrough",
+            "op": "resolve_schema_header",
+            "input": "# yaml-language-server: $schema=https://example.test/schema.json\nkey: value\n",
+            "file": "/workspace/config/app.yaml",
+            "out": {
+                "ok": true,
+                "schema": "https://example.test/schema.json"
+            }
+        },
+        {
+            "id": "schema-header-file-uri-local",
+            "op": "resolve_schema_header",
+            "input": "# $schema: file:///etc/schemas/app%20v1.json\nkey: value\n",
+            "file": "/workspace/config/app.yaml",
+            "out": {
+                "ok": true,
+                "schema": "/etc/schemas/app v1.json"
+            }
+        },
+        {
+            "id": "schema-header-file-uri-fragment",
+            "op": "resolve_schema_header",
+            "input": "# $schema: file:///etc/schemas/app.json#/$defs/root\nkey: value\n",
+            "file": "/workspace/config/app.yaml",
+            "out": {
+                "ok": true,
+                "schema": "file:///etc/schemas/app.json#/$defs/root"
+            }
+        },
+        {
+            "id": "schema-header-relative-with-fragment",
+            "op": "resolve_schema_header",
+            "input": "# $schema: schema.json#/$defs/item\nkey: value\n",
+            "file": "/workspace/config/app.yaml",
+            "out": {
+                "ok": true,
+                "schema": "file:///workspace/config/schema.json#/$defs/item"
+            }
+        },
+        {
+            "id": "schema-header-percent-encoded-space",
+            "op": "resolve_schema_header",
+            "input": "# $schema: my%20schema.json\nkey: value\n",
+            "file": "/workspace/config/app.yaml",
+            "out": {
+                "ok": true,
+                "schema": "/workspace/config/my schema.json"
+            }
+        },
+        {
+            "id": "schema-header-after-bom-and-directives",
+            "op": "resolve_schema_header",
+            "input": "﻿%YAML 1.2\n---\n# $schema: schema.json\nkey: value\n",
+            "file": "/workspace/config/app.yaml",
+            "out": {
+                "ok": true,
+                "schema": "/workspace/config/schema.json"
+            }
+        },
+        {
+            "id": "schema-header-ignored-after-content",
+            "op": "resolve_schema_header",
+            "input": "key: value\n# $schema: schema.json\n",
+            "file": "/workspace/config/app.yaml",
+            "out": {
+                "ok": true,
+                "schema": null
+            }
+        },
+        {
+            "id": "schema-header-absent",
+            "op": "resolve_schema_header",
+            "input": "# regular comment\nkey: value\n",
+            "file": "/workspace/config/app.yaml",
+            "out": {
+                "ok": true,
+                "schema": null
+            }
+        }
+    ]
+}

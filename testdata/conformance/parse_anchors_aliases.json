@@ -1,0 +1,779 @@
+{
+    "format_version": 1,
+    "generated_by": {
+        "generator": "conformance/php/generate.php",
+        "php": "8.5.12",
+        "packages": {
+            "symfony/polyfill-ctype": "v1.37.0",
+            "symfony/yaml": "v8.2.1"
+        }
+    },
+    "group": "parse_anchors_aliases",
+    "cases": [
+        {
+            "id": "anchor-scalar-block",
+            "op": "parse",
+            "input": "a: &ref hello\nb: *ref\n",
+            "out": {
+                "ok": true,
+                "value": {
+                    "t": "map",
+                    "object": false,
+                    "v": [
+                        {
+                            "k": "a",
+                            "v": {
+                                "t": "str",
+                                "v": "hello"
+                            }
+                        },
+                        {
+                            "k": "b",
+                            "v": {
+                                "t": "str",
+                                "v": "hello"
+                            }
+                        }
+                    ]
+                }
+            }
+        },
+        {
+            "id": "anchor-mapping-block",
+            "op": "parse",
+            "input": "defaults: &def\n  host: db.example.test\n  port: 5432\nreplica: *def\n",
+            "out": {
+                "ok": true,
+                "value": {
+                    "t": "map",
+                    "object": false,
+                    "v": [
+                        {
+                            "k": "defaults",
+                            "v": {
+                                "t": "map",
+                                "object": false,
+                                "v": [
+                                    {
+                                        "k": "host",
+                                        "v": {
+                                            "t": "str",
+                                            "v": "db.example.test"
+                                        }
+                                    },
+                                    {
+                                        "k": "port",
+                                        "v": {
+                                            "t": "int",
+                                            "v": 5432
+                                        }
+                                    }
+                                ]
+                            }
+                        },
+                        {
+                            "k": "replica",
+                            "v": {
+                                "t": "map",
+                                "object": false,
+                                "v": [
+                                    {
+                                        "k": "host",
+                                        "v": {
+                                            "t": "str",
+                                            "v": "db.example.test"
+                                        }
+                                    },
+                                    {
+                                        "k": "port",
+                                        "v": {
+                                            "t": "int",
+                                            "v": 5432
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }
+        },
+        {
+            "id": "anchor-sequence-block",
+            "op": "parse",
+            "input": "list: &items\n  - one\n  - two\ncopy: *items\n",
+            "out": {
+                "ok": true,
+                "value": {
+                    "t": "map",
+                    "object": false,
+                    "v": [
+                        {
+                            "k": "list",
+                            "v": {
+                                "t": "seq",
+                                "v": [
+                                    {
+                                        "t": "str",
+                                        "v": "one"
+                                    },
+                                    {
+                                        "t": "str",
+                                        "v": "two"
+                                    }
+                                ]
+                            }
+                        },
+                        {
+                            "k": "copy",
+                            "v": {
+                                "t": "seq",
+                                "v": [
+                                    {
+                                        "t": "str",
+                                        "v": "one"
+                                    },
+                                    {
+                                        "t": "str",
+                                        "v": "two"
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }
+        },
+        {
+            "id": "anchor-inline-sequence",
+            "op": "parse",
+            "input": "[&a 1, *a, &b [2, 3], *b]",
+            "out": {
+                "ok": true,
+                "value": {
+                    "t": "seq",
+                    "v": [
+                        {
+                            "t": "int",
+                            "v": 1
+                        },
+                        {
+                            "t": "int",
+                            "v": 1
+                        },
+                        {
+                            "t": "seq",
+                            "v": [
+                                {
+                                    "t": "int",
+                                    "v": 2
+                                },
+                                {
+                                    "t": "int",
+                                    "v": 3
+                                }
+                            ]
+                        },
+                        {
+                            "t": "seq",
+                            "v": [
+                                {
+                                    "t": "int",
+                                    "v": 2
+                                },
+                                {
+                                    "t": "int",
+                                    "v": 3
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        },
+        {
+            "id": "anchor-inline-mapping",
+            "op": "parse",
+            "input": "{ a: &v hello, b: *v }",
+            "out": {
+                "ok": true,
+                "value": {
+                    "t": "map",
+                    "object": false,
+                    "v": [
+                        {
+                            "k": "a",
+                            "v": {
+                                "t": "str",
+                                "v": "hello"
+                            }
+                        },
+                        {
+                            "k": "b",
+                            "v": {
+                                "t": "str",
+                                "v": "hello"
+                            }
+                        }
+                    ]
+                }
+            }
+        },
+        {
+            "id": "anchor-merge-single",
+            "op": "parse",
+            "input": "base: &base\n  a: 1\n  b: 2\nchild:\n  <<: *base\n  b: 20\n  c: 3\n",
+            "out": {
+                "ok": true,
+                "value": {
+                    "t": "map",
+                    "object": false,
+                    "v": [
+                        {
+                            "k": "base",
+                            "v": {
+                                "t": "map",
+                                "object": false,
+                                "v": [
+                                    {
+                                        "k": "a",
+                                        "v": {
+                                            "t": "int",
+                                            "v": 1
+                                        }
+                                    },
+                                    {
+                                        "k": "b",
+                                        "v": {
+                                            "t": "int",
+                                            "v": 2
+                                        }
+                                    }
+                                ]
+                            }
+                        },
+                        {
+                            "k": "child",
+                            "v": {
+                                "t": "map",
+                                "object": false,
+                                "v": [
+                                    {
+                                        "k": "a",
+                                        "v": {
+                                            "t": "int",
+                                            "v": 1
+                                        }
+                                    },
+                                    {
+                                        "k": "b",
+                                        "v": {
+                                            "t": "int",
+                                            "v": 20
+                                        }
+                                    },
+                                    {
+                                        "k": "c",
+                                        "v": {
+                                            "t": "int",
+                                            "v": 3
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }
+        },
+        {
+            "id": "anchor-merge-precedence-before-merge",
+            "op": "parse",
+            "input": "base: &base\n  a: 1\n  b: 2\nchild:\n  b: 20\n  <<: *base\n  c: 3\n",
+            "out": {
+                "ok": true,
+                "value": {
+                    "t": "map",
+                    "object": false,
+                    "v": [
+                        {
+                            "k": "base",
+                            "v": {
+                                "t": "map",
+                                "object": false,
+                                "v": [
+                                    {
+                                        "k": "a",
+                                        "v": {
+                                            "t": "int",
+                                            "v": 1
+                                        }
+                                    },
+                                    {
+                                        "k": "b",
+                                        "v": {
+                                            "t": "int",
+                                            "v": 2
+                                        }
+                                    }
+                                ]
+                            }
+                        },
+                        {
+                            "k": "child",
+                            "v": {
+                                "t": "map",
+                                "object": false,
+                                "v": [
+                                    {
+                                        "k": "b",
+                                        "v": {
+                                            "t": "int",
+                                            "v": 20
+                                        }
+                                    },
+                                    {
+                                        "k": "a",
+                                        "v": {
+                                            "t": "int",
+                                            "v": 1
+                                        }
+                                    },
+                                    {
+                                        "k": "c",
+                                        "v": {
+                                            "t": "int",
+                                            "v": 3
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }
+        },
+        {
+            "id": "anchor-merge-list",
+            "op": "parse",
+            "input": "a: &a\n  x: 1\n  y: 2\nb: &b\n  y: 20\n  z: 3\nout:\n  <<: [*a, *b]\n  w: 4\n",
+            "out": {
+                "ok": true,
+                "value": {
+                    "t": "map",
+                    "object": false,
+                    "v": [
+                        {
+                            "k": "a",
+                            "v": {
+                                "t": "map",
+                                "object": false,
+                                "v": [
+                                    {
+                                        "k": "x",
+                                        "v": {
+                                            "t": "int",
+                                            "v": 1
+                                        }
+                                    },
+                                    {
+                                        "k": "y",
+                                        "v": {
+                                            "t": "int",
+                                            "v": 2
+                                        }
+                                    }
+                                ]
+                            }
+                        },
+                        {
+                            "k": "b",
+                            "v": {
+                                "t": "map",
+                                "object": false,
+                                "v": [
+                                    {
+                                        "k": "y",
+                                        "v": {
+                                            "t": "int",
+                                            "v": 20
+                                        }
+                                    },
+                                    {
+                                        "k": "z",
+                                        "v": {
+                                            "t": "int",
+                                            "v": 3
+                                        }
+                                    }
+                                ]
+                            }
+                        },
+                        {
+                            "k": "out",
+                            "v": {
+                                "t": "map",
+                                "object": false,
+                                "v": [
+                                    {
+                                        "k": "x",
+                                        "v": {
+                                            "t": "int",
+                                            "v": 1
+                                        }
+                                    },
+                                    {
+                                        "k": "y",
+                                        "v": {
+                                            "t": "int",
+                                            "v": 2
+                                        }
+                                    },
+                                    {
+                                        "k": "z",
+                                        "v": {
+                                            "t": "int",
+                                            "v": 3
+                                        }
+                                    },
+                                    {
+                                        "k": "w",
+                                        "v": {
+                                            "t": "int",
+                                            "v": 4
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }
+        },
+        {
+            "id": "anchor-merge-inline",
+            "op": "parse",
+            "input": "base: &base { a: 1, b: 2 }\nout: { <<: *base, b: 9, c: 3 }\n",
+            "out": {
+                "ok": true,
+                "value": {
+                    "t": "map",
+                    "object": false,
+                    "v": [
+                        {
+                            "k": "base",
+                            "v": {
+                                "t": "map",
+                                "object": false,
+                                "v": [
+                                    {
+                                        "k": "a",
+                                        "v": {
+                                            "t": "int",
+                                            "v": 1
+                                        }
+                                    },
+                                    {
+                                        "k": "b",
+                                        "v": {
+                                            "t": "int",
+                                            "v": 2
+                                        }
+                                    }
+                                ]
+                            }
+                        },
+                        {
+                            "k": "out",
+                            "v": {
+                                "t": "map",
+                                "object": false,
+                                "v": [
+                                    {
+                                        "k": "a",
+                                        "v": {
+                                            "t": "int",
+                                            "v": 1
+                                        }
+                                    },
+                                    {
+                                        "k": "b",
+                                        "v": {
+                                            "t": "int",
+                                            "v": 9
+                                        }
+                                    },
+                                    {
+                                        "k": "c",
+                                        "v": {
+                                            "t": "int",
+                                            "v": 3
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }
+        },
+        {
+            "id": "anchor-merge-scalar-error",
+            "op": "parse",
+            "input": "base: &base scalar\nout:\n  <<: *base\n",
+            "out": {
+                "ok": false,
+                "error": {
+                    "type": "ParseException",
+                    "message": "YAML merge keys used with a scalar value instead of an array at line 3 (near \"<<: *base\").",
+                    "line": 3,
+                    "snippet": "<<: *base"
+                }
+            }
+        },
+        {
+            "id": "anchor-missing-reference-error",
+            "op": "parse",
+            "input": "a: *unknown\n",
+            "out": {
+                "ok": false,
+                "error": {
+                    "type": "ParseException",
+                    "message": "Reference \"unknown\" does not exist at line 1 (near \"a: *unknown\").",
+                    "line": 1,
+                    "snippet": "a: *unknown"
+                }
+            }
+        },
+        {
+            "id": "anchor-circular-reference-error",
+            "op": "parse",
+            "input": "a: &self\n  nested: *self\n",
+            "out": {
+                "ok": false,
+                "error": {
+                    "type": "ParseException",
+                    "message": "Circular reference [self, self] detected for reference \"self\" at line 2 (near \"nested: *self\").",
+                    "line": 2,
+                    "snippet": "nested: *self"
+                }
+            }
+        },
+        {
+            "id": "anchor-alias-disabled-error",
+            "op": "parse",
+            "input": "a: &v 1\nb: *v\n",
+            "flags": [
+                "PARSE_EXCEPTION_ON_ALIAS"
+            ],
+            "out": {
+                "ok": false,
+                "error": {
+                    "type": "ParseException",
+                    "message": "Aliases are disabled at line 2 (near \"b: *v\").",
+                    "line": 2,
+                    "snippet": "b: *v"
+                }
+            }
+        },
+        {
+            "id": "anchor-alias-comment-after",
+            "op": "parse",
+            "input": "a: &ref 42\nb: *ref # comment\n",
+            "out": {
+                "ok": true,
+                "value": {
+                    "t": "map",
+                    "object": false,
+                    "v": [
+                        {
+                            "k": "a",
+                            "v": {
+                                "t": "int",
+                                "v": 42
+                            }
+                        },
+                        {
+                            "k": "b",
+                            "v": {
+                                "t": "int",
+                                "v": 42
+                            }
+                        }
+                    ]
+                }
+            }
+        },
+        {
+            "id": "anchor-empty-alias-error",
+            "op": "parse",
+            "input": "a: *\n",
+            "out": {
+                "ok": false,
+                "error": {
+                    "type": "ParseException",
+                    "message": "Reference \"\" does not exist at line 1 (near \"a: *\").",
+                    "line": 1,
+                    "snippet": "a: *"
+                }
+            }
+        },
+        {
+            "id": "limit-nesting-exceeded-flow",
+            "op": "parse",
+            "input": "[[[[1]]]]",
+            "max_nesting": 3,
+            "out": {
+                "ok": false,
+                "error": {
+                    "type": "ParseException",
+                    "message": "Maximum nesting depth of 3 exceeded at line 1 (near \"[[[[1]]]]\").",
+                    "line": 1,
+                    "snippet": "[[[[1]]]]"
+                }
+            }
+        },
+        {
+            "id": "limit-nesting-allowed-flow",
+            "op": "parse",
+            "input": "[[[1]]]",
+            "max_nesting": 3,
+            "out": {
+                "ok": true,
+                "value": {
+                    "t": "seq",
+                    "v": [
+                        {
+                            "t": "seq",
+                            "v": [
+                                {
+                                    "t": "seq",
+                                    "v": [
+                                        {
+                                            "t": "int",
+                                            "v": 1
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        },
+        {
+            "id": "limit-nesting-exceeded-block",
+            "op": "parse",
+            "input": "a:\n  b:\n    c:\n      d: 1\n",
+            "max_nesting": 2,
+            "out": {
+                "ok": false,
+                "error": {
+                    "type": "ParseException",
+                    "message": "Maximum nesting depth of 2 exceeded at line 4.",
+                    "line": 4,
+                    "snippet": ""
+                }
+            }
+        },
+        {
+            "id": "limit-collection-aliases-exceeded",
+            "op": "parse",
+            "input": "base: &b [1, 2]\na: *b\nb: *b\nc: *b\n",
+            "max_aliases": 2,
+            "out": {
+                "ok": false,
+                "error": {
+                    "type": "ParseException",
+                    "message": "Maximum number of collection aliases (2) exceeded. This limit can be increased via the Parser constructor at line 4 (near \"c: *b\").",
+                    "line": 4,
+                    "snippet": "c: *b"
+                }
+            }
+        },
+        {
+            "id": "limit-collection-aliases-scalars-not-counted",
+            "op": "parse",
+            "input": "base: &s hello\na: *s\nb: *s\nc: *s\n",
+            "max_aliases": 1,
+            "out": {
+                "ok": true,
+                "value": {
+                    "t": "map",
+                    "object": false,
+                    "v": [
+                        {
+                            "k": "base",
+                            "v": {
+                                "t": "str",
+                                "v": "hello"
+                            }
+                        },
+                        {
+                            "k": "a",
+                            "v": {
+                                "t": "str",
+                                "v": "hello"
+                            }
+                        },
+                        {
+                            "k": "b",
+                            "v": {
+                                "t": "str",
+                                "v": "hello"
+                            }
+                        },
+                        {
+                            "k": "c",
+                            "v": {
+                                "t": "str",
+                                "v": "hello"
+                            }
+                        }
+                    ]
+                }
+            }
+        },
+        {
+            "id": "limit-billion-laughs-rejected",
+            "op": "parse",
+            "input": "a: &a [1, 1, 1, 1]\nb: &b [*a, *a, *a, *a]\nc: &c [*b, *b, *b, *b]\nd: &d [*c, *c, *c, *c]\ne: &e [*d, *d, *d, *d]\nf: &f [*e, *e, *e, *e]\n",
+            "max_aliases": 32,
+            "out": {
+                "ok": false,
+                "error": {
+                    "type": "ParseException",
+                    "message": "Maximum number of nodes expanded by collection aliases (4288) exceeded. This limit can be increased via the Parser constructor at line 6 (near \"f: &f [*e, *e, *e, *e]\").",
+                    "line": 6,
+                    "snippet": "f: &f [*e, *e, *e, *e]"
+                }
+            }
+        },
+        {
+            "id": "limit-invalid-max-nesting-error",
+            "op": "parse",
+            "input": "a: 1",
+            "max_nesting": 0,
+            "out": {
+                "ok": false,
+                "error": {
+                    "type": "InvalidArgumentException",
+                    "message": "The maximum nesting depth must be greater than 0."
+                }
+            }
+        },
+        {
+            "id": "limit-invalid-max-aliases-error",
+            "op": "parse",
+            "input": "a: 1",
+            "max_aliases": -1,
+            "out": {
+                "ok": false,
+                "error": {
+                    "type": "InvalidArgumentException",
+                    "message": "The maximum number of collection aliases must be greater than or equal to 0."
+                }
+            }
+        }
+    ]
+}
