@@ -1,0 +1,2 @@
+go test fuzz v1
+string("special: \"a\\tb\\nc\"\n")

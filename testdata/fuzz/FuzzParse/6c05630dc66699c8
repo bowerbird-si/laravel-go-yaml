@@ -1,0 +1,2 @@
+go test fuzz v1
+string("bin: !!binary aGVsbG8=\n")

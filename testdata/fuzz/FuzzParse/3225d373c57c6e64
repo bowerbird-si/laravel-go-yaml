@@ -1,0 +1,2 @@
+go test fuzz v1
+string("fold: >+\n  para 1\n  cont\n\n  para 2\n")

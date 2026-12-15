@@ -1,0 +1,2 @@
+go test fuzz v1
+string("lit: |-\n  line 1\n  line 2\n")

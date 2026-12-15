@@ -1,0 +1,2 @@
+go test fuzz v1
+string("\"escaped \\n \\u00e9 \\U0001F600\"\n")

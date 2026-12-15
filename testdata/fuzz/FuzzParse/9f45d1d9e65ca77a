@@ -1,0 +1,2 @@
+go test fuzz v1
+string("base: &base\n  x: 1\nchild:\n  <<: *base\n  y: 2\n")
