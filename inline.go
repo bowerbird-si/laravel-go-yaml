@@ -899,10 +899,11 @@ func (ic *inlineContext) evaluateScalar(scalar string, refs map[string]any, isQu
 		if !ok {
 			return nil, ic.parseErr(fmt.Sprintf(`Reference "%s" does not exist.`, refName), ic.parsedLineNumber+1, refName, nil)
 		}
-		if err := ic.state.countAlias(refName, refVal, ic.parsedLineNumber+1, "", ic.parsedFilename, ic.hasParsedFilename); err != nil {
+		alias, err := ic.state.countAlias(refName, refVal, ic.parsedLineNumber+1, "", ic.parsedFilename, ic.hasParsedFilename)
+		if err != nil {
 			return nil, err
 		}
-		return refVal, nil
+		return alias, nil
 	}
 
 	scalarLower := strings.ToLower(scalar)

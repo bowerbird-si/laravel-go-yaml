@@ -578,10 +578,11 @@ func (bp *blockParser) doParseCommon(rawValue string, isFromBlock bool, hasConte
 						}
 						return nil, NewParseError(fmt.Sprintf(`Reference "%s" does not exist.`, refName), bp.getRealCurrentLineNb()+1, bp.currentLine, bp.filename, bp.hasFile, nil)
 					}
-					if err := bp.state.countAlias(refName, refVal, bp.getRealCurrentLineNb()+1, bp.currentLine, bp.filename, bp.hasFile); err != nil {
+					alias, err := bp.state.countAlias(refName, refVal, bp.getRealCurrentLineNb()+1, bp.currentLine, bp.filename, bp.hasFile)
+					if err != nil {
 						return nil, err
 					}
-					if err := mergeValueIntoMap(mapData, refVal, flags&ParseObjectForMap != 0, false, bp.getRealCurrentLineNb()+1, bp.currentLine, bp.filename, bp.hasFile); err != nil {
+					if err := mergeValueIntoMap(mapData, alias, flags&ParseObjectForMap != 0, false, bp.getRealCurrentLineNb()+1, bp.currentLine, bp.filename, bp.hasFile); err != nil {
 						return nil, err
 					}
 				} else {
@@ -1363,10 +1364,11 @@ func (bp *blockParser) parseValue(value string, flags Flag, context string) (any
 			}
 			return nil, NewParseError(fmt.Sprintf(`Reference "%s" does not exist.`, refName), bp.getRealCurrentLineNb()+1, bp.currentLine, bp.filename, bp.hasFile, nil)
 		}
-		if err := bp.state.countAlias(refName, refVal, bp.getRealCurrentLineNb()+1, bp.currentLine, bp.filename, bp.hasFile); err != nil {
+		alias, err := bp.state.countAlias(refName, refVal, bp.getRealCurrentLineNb()+1, bp.currentLine, bp.filename, bp.hasFile)
+		if err != nil {
 			return nil, err
 		}
-		return refVal, nil
+		return alias, nil
 	}
 
 	if len(value) > 0 && (value[0] == '!' || value[0] == '|' || value[0] == '>') {

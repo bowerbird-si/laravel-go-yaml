@@ -437,3 +437,32 @@ func TestDumpEmptyMappingAsSequence(t *testing.T) {
 		}
 	}
 }
+
+func TestAliasesAreCopies(t *testing.T) {
+	// A PHP array is a value: a change made through one alias leaves the anchored value and the
+	// other aliases as they were.
+	value, err := yaml.Parse("a: &x {k: 1, inner: {n: 1}}\nb: *x\nc: &y [1, {n: 1}]\nd: *y\ne: &t !tag {k: 1}\nf: *t\n", yaml.ParseCustomTags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	document := value.(*yaml.Map)
+	b, _ := document.Get("b")
+	b.(*yaml.Map).Set("k", int64(2))
+	inner, _ := b.(*yaml.Map).Get("inner")
+	inner.(*yaml.Map).Set("n", int64(2))
+	d, _ := document.Get("d")
+	d.([]any)[0] = int64(9)
+	nested, _ := d.([]any)[1].(*yaml.Map).Get("n")
+
+	a, _ := document.Get("a")
+	anchoredKey, _ := a.(*yaml.Map).Get("k")
+	anchoredInner, _ := a.(*yaml.Map).Get("inner")
+	c, _ := document.Get("c")
+	tagged, _ := document.Get("f")
+	if anchoredKey != int64(1) || anchoredInner.(*yaml.Map).Entries()[0].Value != int64(1) || c.([]any)[0] != int64(1) || nested != int64(1) {
+		t.Fatalf("a change through an alias reached another value: a.k=%v a.inner.n=%v c.0=%v d.1.n=%v", anchoredKey, anchoredInner.(*yaml.Map).Entries()[0].Value, c.([]any)[0], nested)
+	}
+	if tagged.(*yaml.TaggedValue).Tag != "tag" {
+		t.Fatalf("an alias lost its tag: %+v", tagged)
+	}
+}

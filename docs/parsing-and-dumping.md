@@ -57,6 +57,8 @@ Combining `yaml.DumpNullAsEmpty` and `yaml.DumpNullAsTilde` returns `yaml.ErrInv
 
 Block and inline anchors (`&base`), aliases (`*base`), and merge keys (`<<: *base`, `<<: [*a, *b]`) follow `symfony/yaml` precedence rules: keys explicitly defined in a mapping take precedence over merged keys, and keys declared after a merge key may override merged entries. Missing or circular references return `*yaml.ParseError`.
 
+An alias stands for a copy of the anchored collection, as a PHP array is a value: a change made to one of them in the parsed document leaves the others as they were. Scalars are not copied, as Go's strings and numbers cannot change.
+
 ## Error handling
 
 All errors match `yaml.ErrYAML` via `errors.Is`:
