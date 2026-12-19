@@ -15,7 +15,7 @@ Report vulnerabilities privately through GitHub using [SECURITY.md](../SECURITY.
 | `WithMaxAliasesForCollections` | 128 | Excessive collection alias expansion |
 | `WithMaxExpandedNodes` | 100,000 | Exponential alias expansion ("billion laughs") |
 | `WithMaxNodes` | 250,000 | Huge flat collection allocations |
-| `WithMaxExpandedBytes` | 64 MiB | Repeated large-scalar alias memory amplification |
+| `WithMaxExpandedBytes` | 64 MiB | Large values behind aliases, scalars included, where PHP counts only aliases to collections |
 
 Pass `yaml.ParseExceptionOnAlias` to disable alias resolution completely when untrusted documents do not need anchors and aliases.
 
@@ -28,8 +28,10 @@ Pass `yaml.ParseExceptionOnAlias` to disable alias resolution completely when un
 
 - `yaml.LocalSchemaValidator` never makes outbound HTTP or HTTPS requests. Remote schema headers and `$ref` URLs are rejected (or skipped when validation is optional).
 - `yaml.FileUriToPath` rejects non-local hosts, UNC paths, and NUL bytes.
-- Local schema files are capped at `yaml.DefaultMaxSchemaBytes` (4 MiB) and `$ref` cycles are broken safely.
+- Local schema files are capped at `yaml.DefaultMaxSchemaBytes` (4 MiB) and `$ref` cycles are detected.
+- Schema validation fails closed. Each document loaded through `$ref` is read once (64 MiB altogether at most), a `$ref` chain stops at 128 levels, and a schema that multiplies its checks stops after a million. A file past any of these limits is reported as invalid, never as valid. PHP's validator has none of these limits.
 - `Parser.ParseFile` and `laravelyaml.Service.ParseUpload` reject non-regular files (directories, FIFOs, devices) and NUL bytes.
+- `lint:yaml` reads a file or standard input up to the input limit plus one byte, and reports anything larger as invalid without loading it.
 - `Linter.LintPaths` tracks canonical directory paths to avoid symlink loops.
 
 ## Dumper safety

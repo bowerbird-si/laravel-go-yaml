@@ -1,12 +1,12 @@
 # laravel-go-yaml
 
 <!-- kit:badges -->
-[![CI](https://img.shields.io/github/actions/workflow/status/bowerbird-si/laravel-go-yaml/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI)](https://github.com/bowerbird-si/laravel-go-yaml/actions/workflows/ci.yml) [![status: pre-release](https://img.shields.io/badge/status-pre--release-orange?style=flat)](#status-and-licence) [![docs](https://img.shields.io/badge/docs-guide-blue?style=flat&logo=readthedocs)](https://oss.bowerbird.si/go-yaml/) [![PHP parity: full](https://img.shields.io/badge/parity-full%20%C2%B7%20235%20fixtures-brightgreen?style=flat&logo=php)](#php-parity) [![Go 1.27](https://img.shields.io/badge/Go-1.27-blue?style=flat&logo=go)](#compatibility) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue?style=flat)](LICENSE) [![Discord](https://img.shields.io/badge/community-Discord-5865F2?style=flat&logo=discord)](https://bowerbird.si/community)
+[![CI](https://img.shields.io/github/actions/workflow/status/bowerbird-si/laravel-go-yaml/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI)](https://github.com/bowerbird-si/laravel-go-yaml/actions/workflows/ci.yml) [![status: pre-release](https://img.shields.io/badge/status-pre--release-orange?style=flat)](#status-and-licence) [![docs](https://img.shields.io/badge/docs-guide-blue?style=flat&logo=readthedocs)](https://oss.bowerbird.si/go-yaml/) [![PHP parity: core](https://img.shields.io/badge/parity-core%20%C2%B7%20317%20fixtures-green?style=flat&logo=php)](#php-parity) [![Go 1.27](https://img.shields.io/badge/Go-1.27-blue?style=flat&logo=go)](#compatibility) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue?style=flat)](LICENSE) [![Discord](https://img.shields.io/badge/community-Discord-5865F2?style=flat&logo=discord)](https://bowerbird.si/community)
 <!-- /kit:badges -->
 
 Go port of [`symfony/yaml`](https://github.com/symfony/yaml): YAML parser, dumper, custom tags, anchors, aliases, dates, and linter. Community package, not affiliated with Laravel.
 
-It reproduces `symfony/yaml` v8.2.1 behaviour in a zero-dependency Go core package plus a Laravel for Go adapter (`laravelyaml`), with bounded alias expansion, nesting depth caps, and local-only JSON Schema linting.
+It reproduces the parsed values, dumped YAML text and error messages of `symfony/yaml` v8.2.1 in a zero-dependency Go core package, and the verdicts and reports of its `lint:yaml` command in a Laravel for Go adapter (`laravelyaml`), with bounded alias expansion, nesting depth caps, and local-only JSON Schema linting.
 
 ## Quick start
 
@@ -52,16 +52,25 @@ Follows [symfony/yaml](https://github.com/symfony/yaml) 8.2.1 (commit `2b59d67f9
 
 | Parity level | Abilities | Covered | Diverged | Planned | PHP fixtures | Last verified |
 | --- | --- | --- | --- | --- | --- | --- |
-| full | 29 | 26 | 3 | 0 | 235 | 2026-12-15 |
+| core | 30 | 25 | 4 | 1 | 317 | 2026-12-20 |
 
 Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/laravel-go-yaml/blob/main/parity.toml), with the tests that cover it or the reason it differs.
 <!-- /kit:parity -->
 
 ## Differences from PHP
 
+Every `diverged` row in `parity.toml` is listed here, and the one row that is still planned:
+
 - **`Yaml::PARSE_OBJECT` (`parse.php_object`):** Go does not execute PHP `unserialize()` or instantiate arbitrary classes. When `yaml.ParseObject` is enabled, `!php/object` returns an inert `*yaml.PHPObject` holding the raw serialized string; when disabled, it returns `nil` or `*yaml.ParseError` under `yaml.ParseExceptionOnInvalidType`, matching PHP.
 - **`Yaml::PARSE_CONSTANT` (`parse.php_constant`):** Go has no runtime PHP constant or enum registry. When `yaml.ParseConstant` is enabled, `!php/const` and `!php/enum` resolve only against explicit allowlists passed via `yaml.WithConstants` and `yaml.WithEnums`.
 - **`Yaml::DUMP_OBJECT` and `Yaml::DUMP_EXCEPTION_ON_INVALID_TYPE` (`dump.php_object_and_invalid_type`):** Go does not serialize arbitrary values into PHP `serialize()` format. `yaml.DumpObject` emits `!php/object` only for explicit `*yaml.PHPObject` values; use `yaml.DumpObjectAsMap` to dump `*yaml.Object` values or Go structs as mappings.
+- **`lint.formats`:** the JSON report, the GitHub annotations and the exit codes of `lint:yaml` are PHP's, except that PHP escapes non-ASCII characters in JSON as `\uXXXX`. The text report keeps PHP's wording as plain lines instead of console blocks, a GitLab fingerprint is the port's own 64-bit hash, and a directory's files are reported sorted by path.
+
+The row that is still planned:
+
+- **`schema.validator.keywords`:** PHP validates schemas with `opis/json-schema`. The port checks `type`, `const`, `enum`, the length, number, item and property limits, `items`, `properties`, `additionalProperties`, `$ref`, `allOf`, `anyOf`, `oneOf`, `not` and boolean schemas, with PHP's messages. It ignores the other keywords, `pattern`, `format` and `if` among them: a file that breaks one of them passes `lint:yaml` here, where PHP's `lint:yaml` fails it.
+
+The port also has limits PHP doesn't have. Input over 16 MiB, more than 250,000 nodes or more than 64 MiB of values behind aliases is rejected, aliases to scalars included. A schema `$ref` chain stops at 128 levels and a schema at a million checks: a file past either is reported invalid. See [Security](docs/security.md).
 
 See [docs/migrating-from-php.md](docs/migrating-from-php.md) for the full API mapping and migration notes.
 
@@ -80,7 +89,7 @@ See the [guide](docs/index.md) for full documentation, recipes, and security lim
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-25 tests · 235 PHP fixtures · 3 fuzz targets (counted by `kit readme`)
+29 tests · 317 PHP fixtures · 4 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

@@ -17,8 +17,8 @@ source = "github.com/bowerbird-si/laravel-rust-yaml@8e73ad223105ed26a3416cbb0e15
 path = "testdata/conformance"
 
 [parity]
-level = "full"
-verified = 2026-12-15
+level = "core"
+verified = 2026-12-20
 
 # ---------------------------------------------------------------------------
 # Entrypoints and constructor limits (Yaml, Parser, Dumper)
@@ -304,23 +304,36 @@ tests = [
 
 [[ability]]
 id = "lint.syntax"
-upstream = "LintCommand (lint:yaml) syntax validation for stdin, files, directories (*.yml, *.yaml), --exclude, and --parse-tags"
+upstream = "LintCommand (lint:yaml) syntax validation for stdin, files, directories (*.yml, *.yaml), --exclude, --parse-tags, rejected options and unreadable paths"
 status = "covered"
 core = true
 tests = [
-  "schema_lint_test.go::TestLinterFormatsAndDirectoryWalk",
+  "conformance_test.go::TestConformancePHPFixtures",
+  "testdata/conformance/lint.json#lint-directory-mixed",
+  "testdata/conformance/lint.json#lint-stdin-invalid",
+  "testdata/conformance/lint.json#lint-file-not-utf8",
+  "testdata/conformance/lint.json#lint-custom-tags-disabled",
+  "testdata/conformance/lint.json#lint-missing-file",
+  "security_test.go::TestSecurityLinterReadsNoMoreThanItsInputLimit",
+  "security_test.go::TestSecurityLintArgumentsMatchTheCommand",
   "laravelyaml/laravelyaml_test.go::TestLintCommandViaLaravelConsole",
 ]
 
 [[ability]]
 id = "lint.formats"
 upstream = "LintCommand output formats (txt, json, github, gitlab) and exit codes"
-status = "covered"
+status = "diverged"
 core = true
 tests = [
+  "conformance_test.go::TestConformancePHPFixtures",
+  "testdata/conformance/lint.json#lint-format-json-command",
+  "testdata/conformance/lint.json#lint-format-github-errors",
+  "testdata/conformance/lint.json#lint-format-gitlab-errors",
+  "testdata/conformance/lint.json#lint-format-txt-errors",
   "schema_lint_test.go::TestLinterFormatsAndDirectoryWalk",
   "laravelyaml/laravelyaml_test.go::TestLintCommandViaLaravelConsole",
 ]
+reason = "The JSON report, the GitHub annotations and the exit codes are PHP's, except that PHP escapes non-ASCII characters in JSON as \\uXXXX. The text report keeps PHP's wording but not SymfonyStyle's console blocks, and a GitLab fingerprint is a 64-bit FNV-1a hash where PHP's is XXH3. A directory's files are reported sorted by file name; PHP reports them in the order the filesystem lists them, which differs between machines."
 
 [[ability]]
 id = "schema.header_resolver"
@@ -330,14 +343,24 @@ core = false
 tests = [
   "conformance_test.go::TestConformancePHPFixtures",
   "testdata/conformance/schema_header.json#schema-header-yls-relative",
+  "testdata/conformance/schema_header.json#schema-header-relative-with-fragment",
 ]
 
 [[ability]]
 id = "schema.validator"
-upstream = "Schema\\SchemaValidator local JSON Schema validation and YAML line-number resolution for --check-schema and --schema"
+upstream = "Schema\\SchemaValidator local JSON Schema validation and YAML line-number resolution for --check-schema and --schema, with the messages of its validator (opis/json-schema 2.6): type, const, enum, minLength, maxLength, minimum, maximum, exclusiveMinimum, exclusiveMaximum, minItems, maxItems, uniqueItems, items, minProperties, maxProperties, required, properties, additionalProperties, $ref, allOf, anyOf, oneOf, not and boolean schemas"
 status = "covered"
 core = false
 tests = [
+  "conformance_test.go::TestConformancePHPFixtures",
+  "testdata/conformance/lint.json#lint-schema-header-violation",
+  "testdata/conformance/lint.json#lint-schema-nested-list-violations",
+  "testdata/conformance/lint.json#lint-schema-combinators",
+  "testdata/conformance/lint.json#lint-schema-required-and-extra",
+  "testdata/conformance/lint.json#lint-schema-relative-ref",
+  "testdata/conformance/lint.json#lint-schema-header-missing-required",
+  "security_test.go::TestSecuritySchemaValidatorFailsClosedPastItsLimits",
+  "security_test.go::TestSecuritySchemaValidatorReadsEachReferencedDocumentOnce",
   "schema_lint_test.go::TestSchemaValidatorAndLocateLine",
   "security_test.go::TestSecuritySchemaRejectsRemoteAndNonLocalURIs",
 ]

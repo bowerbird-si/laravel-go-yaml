@@ -43,11 +43,18 @@ out, err := yaml.DumpWith(data, 4, 2, yaml.DumpMultiLineLiteralBlock)
 
 ## Deliberate differences from PHP
 
-Three PHP-runtime abilities diverge intentionally in Go:
+Every `diverged` row in `parity.toml` is listed here, and the one row that is still planned:
 
 1. **`Yaml::PARSE_OBJECT` (`parse.php_object`):** Go does not run PHP `unserialize()` or instantiate arbitrary PHP classes. When `yaml.ParseObject` is disabled, `!php/object` returns `nil` (or `*yaml.ParseError` under `yaml.ParseExceptionOnInvalidType`), matching PHP. When `yaml.ParseObject` is enabled, `!php/object` returns an inert `*yaml.PHPObject{Serialized: ...}` holding the raw string payload.
 2. **`Yaml::PARSE_CONSTANT` (`parse.php_constant`):** Go has no global runtime PHP constant or enum registry. When `yaml.ParseConstant` is disabled, `!php/const` and `!php/enum` return `nil` (or `*yaml.ParseError` under `yaml.ParseExceptionOnInvalidType`), matching PHP. When enabled, they resolve only against explicit allowlists passed via `yaml.WithConstants(...)` and `yaml.WithEnums(...)`.
 3. **`Yaml::DUMP_OBJECT` and `Yaml::DUMP_EXCEPTION_ON_INVALID_TYPE` (`dump.php_object_and_invalid_type`):** Go does not serialize arbitrary structs into PHP `serialize()` format. `yaml.DumpObject` emits `!php/object '...'` only for `*yaml.PHPObject` values; use `yaml.DumpObjectAsMap` to dump `*yaml.Object` values or Go structs as YAML mappings. Unsupported types such as channels or unmapped structs return `nil` (`null`) by default or `*yaml.DumpError` under `yaml.DumpExceptionOnInvalidType`.
+4. **`lint.formats`:** the JSON report, the GitHub annotations and the exit codes of `lint:yaml` are PHP's, except that PHP escapes non-ASCII characters in JSON as `\uXXXX`. The text report keeps PHP's wording as plain lines instead of console blocks, a GitLab fingerprint is the port's own 64-bit hash, and a directory's files are reported sorted by path where PHP's order is the filesystem's.
+
+The row that is still planned:
+
+- **`schema.validator.keywords`:** PHP validates schemas with `opis/json-schema`. The port checks `type`, `const`, `enum`, the length, number, item and property limits, `items`, `properties`, `additionalProperties`, `$ref`, `allOf`, `anyOf`, `oneOf`, `not` and boolean schemas, with PHP's messages. It ignores the other keywords, `pattern`, `format` and `if` among them: a file that breaks one of them passes `lint:yaml` here, where PHP's `lint:yaml` fails it.
+
+The port also has limits PHP doesn't have. Input over 16 MiB, more than 250,000 nodes or more than 64 MiB of values behind aliases is rejected; aliases to scalars count toward the last one, where PHP counts only aliases to collections. A schema `$ref` chain stops at 128 levels and a schema at a million checks: a file past either is reported as invalid. See [Security](security.md).
 
 ## Migration traps
 

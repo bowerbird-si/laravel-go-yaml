@@ -7,7 +7,7 @@ of `symfony/yaml` v8.2.1.
 ## Trust boundaries
 
 1. **Untrusted YAML input** passed to `yaml.Parse`, `yaml.ParseBytes`, `yaml.ParseFile`,
-   `Parser.Parse`, `Linter.LintContent`, `Linter.LintPaths`, or `laravelyaml.Service` request/upload
+   `Parser.Parse`, `Linter.LintContent`, `Linter.LintPaths`, `Linter.LintArguments`, or `laravelyaml.Service` request/upload
    helpers. Attackers may supply arbitrary bytes, deeply nested block or flow structures, cyclic or
    exponential anchor/alias graphs, oversized scalars, or PHP-specific tags.
 2. **Untrusted file paths and schema headers** passed to `Parser.ParseFile`,
@@ -79,6 +79,13 @@ of `symfony/yaml` v8.2.1.
     fragment components, and rejects NUL bytes.
   - Local schema reads are capped at `DefaultMaxSchemaBytes` (4 MiB), check regular-file mode, and
     track active `$ref` keys to break reference cycles safely.
+  - Schema validation fails closed. Each document loaded through `$ref` is read once (64 MiB
+    altogether at most), a `$ref` chain stops at 128 levels, and a schema that multiplies its
+    checks through `anyOf`, `oneOf`, `allOf` or `$ref` stops after a million: a file past any of
+    these limits is reported as invalid, never as valid. At most 100 violations are reported per
+    file, as in PHP.
+  - `lint:yaml` reads a file or standard input up to the parser's input limit plus one byte, and
+    reports anything larger as invalid without loading it.
   - `Parser.ParseFile` rejects NUL bytes and non-regular files (directories, FIFOs, devices) before
     reading through `io.LimitReader`.
   - `Linter.LintPaths` tracks canonical directory paths via `filepath.EvalSymlinks` to avoid symlink
@@ -107,9 +114,9 @@ of `symfony/yaml` v8.2.1.
 
 ## Fuzz testing
 
-Fuzz targets in `fuzz_test.go` exercise `Parse`, `ParseInline`, `Dump` round-trips,
-`FileHeaderSchemaResolver.Resolve`, and `LocateLine` with committed seed corpora under
-`testdata/fuzz/`.
+Four fuzz targets in `fuzz_test.go` exercise `Parse` under four flag sets, `Dump` round-trips,
+`FileHeaderSchemaResolver.Resolve` with `LocateLine`, and schema validation, with committed seed
+corpora under `testdata/fuzz/`.
 
 ## Residual responsibilities for applications
 
@@ -118,3 +125,5 @@ Fuzz targets in `fuzz_test.go` exercise `Parse`, `ParseInline`, `Dump` round-tri
   documents.
 - Disable schema checking (`WithLintCheckSchema(false)`) or confine schemas to trusted local
   directories when linting untrusted repositories.
+- Count only on the keywords `LocalSchemaValidator` checks; a schema keyword it does not know is
+  ignored, so a file that breaks it passes. See [Linting and schemas](../docs/linting-and-schemas.md).
