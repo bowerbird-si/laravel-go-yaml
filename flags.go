@@ -95,8 +95,8 @@ const (
 	DefaultMaxAliasesForCollections = 128
 
 	// DefaultMaxInputBytes is the default maximum YAML input size accepted by
-	// Parser.Parse and Parser.ParseFile (10 MiB).
-	DefaultMaxInputBytes = 10 * 1024 * 1024
+	// Parser.Parse and Parser.ParseFile (16 MiB).
+	DefaultMaxInputBytes = 16 * 1024 * 1024
 
 	// DefaultMaxExpandedNodes is the default hard upper bound on expanded
 	// collection nodes across aliases to guard against billion-laughs expansion.

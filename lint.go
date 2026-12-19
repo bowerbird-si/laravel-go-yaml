@@ -3,17 +3,14 @@
 package yaml
 
 import (
-	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
+	"sort"
 	"strings"
 )
 
@@ -32,17 +29,50 @@ const (
 	LintFormatGitLab LintFormat = "gitlab"
 )
 
-// LintResult captures the lint outcome for a single YAML document or file
+// ParseLintFormat returns the format a `lint:yaml --format` option names, or the
+// InvalidArgumentException PHP's command throws for any other name.
+func ParseLintFormat(name string) (LintFormat, error) {
+	switch LintFormat(name) {
+	case LintFormatTxt, LintFormatJSON, LintFormatGitHub, LintFormatGitLab:
+		return LintFormat(name), nil
+	default:
+		return "", &lintRejected{`Supported formats are "txt", "json", "github", "gitlab".`, ErrInvalidArgument}
+	}
+}
+
+// LintResult is the outcome for one YAML document or file
 // (LintCommand::validate).
 type LintResult struct {
-	File              string `json:"file"`
-	Line              int    `json:"line,omitempty"`
-	Valid             bool   `json:"valid"`
-	Message           string `json:"message,omitempty"`
-	Schema            string `json:"-"`
-	HasSchema         bool   `json:"-"`
-	UnavailableSchema string `json:"-"`
+	// File is the path linted, or "" for standard input.
+	File string
+	// Line is the 1-based line of the first error, -1 for input rejected before it was parsed, and
+	// 0 when there is none.
+	Line int
+	// Valid reports whether the file passed the syntax check and the schema check, when one ran.
+	Valid bool
+	// Message is the error, or the violations joined by newlines, when the file is not valid.
+	Message string
+	// Schema is the schema the file was checked against, or that could not be used.
+	Schema string
+	// UnavailableSchema is the schema that was skipped because validation is optional.
+	UnavailableSchema string
+
+	// schemaReported is set once a schema check ran or was skipped for the file: the JSON report
+	// and the verbose text report then carry a schema field for it (PHP's validate() sets the
+	// "schema" key in exactly those cases).
+	schemaReported bool
 }
+
+// lintRejected says that `lint:yaml` stopped before it reported anything, in the words of the
+// exception PHP's command throws.
+type lintRejected struct {
+	message string
+	kind    error
+}
+
+func (e *lintRejected) Error() string { return e.message }
+
+func (e *lintRejected) Unwrap() error { return e.kind }
 
 // LintOption configures a Linter created with NewLinter.
 type LintOption func(*lintConfig)
@@ -90,7 +120,7 @@ func WithLintSchema(schema string) LintOption {
 // WithLintExcludes sets file paths to skip when linting directories
 // (--exclude).
 func WithLintExcludes(paths ...string) LintOption {
-	return func(c *lintConfig) { c.excludes = slices.Clone(paths) }
+	return func(c *lintConfig) { c.excludes = append([]string(nil), paths...) }
 }
 
 // WithLintSchemaResolver sets the SchemaResolver used to discover per-file
@@ -124,6 +154,8 @@ type Linter struct {
 }
 
 // NewLinter constructs a Linter with the given options.
+//
+// It rejects a schema combined with disabled schema checking, as PHP's command does.
 func NewLinter(opts ...LintOption) (*Linter, error) {
 	cfg := lintConfig{
 		schemaResolver:  NewFileHeaderSchemaResolver(),
@@ -144,11 +176,11 @@ func NewLinter(opts ...LintOption) (*Linter, error) {
 		cfg.checkSchema = cfg.schemaValidator.IsSupported()
 	}
 	if cfg.schema != "" && !cfg.checkSchema {
-		return nil, fmt.Errorf(`%w: the "--schema" option cannot be used with "--no-check-schema"`, ErrInvalidArgument)
+		return nil, &lintRejected{`The "--schema" option cannot be used with "--no-check-schema".`, ErrInvalidArgument}
 	}
 	requireSchema := cfg.requireSchema || cfg.schema != ""
 	if requireSchema && !cfg.schemaValidator.IsSupported() {
-		return nil, fmt.Errorf("%w: validating against a JSON Schema requires a configured SchemaValidator", ErrRuntime)
+		return nil, &lintRejected{`Validating against a JSON Schema requires a configured SchemaValidator.`, ErrRuntime}
 	}
 	cfg.requireSchema = requireSchema
 
@@ -165,30 +197,23 @@ func NewLinter(opts ...LintOption) (*Linter, error) {
 	return &Linter{cfg: cfg, parser: parser}, nil
 }
 
-// LintContent validates a YAML string (optionally associated with file)
-// (LintCommand::validate).
+// LintContent validates a YAML string, as PHP's LintCommand::validate() does.
+//
+// A file with no path is reported with an empty File.
 func (l *Linter) LintContent(content string, file string) LintResult {
 	flags := ParseConstant
 	if l.cfg.parseTags {
 		flags |= ParseCustomTags
 	}
+	// Mappings are parsed as objects for the schema, so that an empty one is not mistaken for an
+	// empty sequence.
 	if l.cfg.checkSchema {
 		flags |= ParseObjectForMap
 	}
 
 	data, err := l.parser.Parse(content, flags)
 	if err != nil {
-		line := 0
-		var pe *ParseError
-		if errors.As(err, &pe) {
-			line = pe.GetParsedLine()
-		}
-		return LintResult{
-			File:    file,
-			Line:    line,
-			Valid:   false,
-			Message: err.Error(),
-		}
+		return LintResult{File: file, Line: parsedLine(err), Valid: false, Message: err.Error()}
 	}
 
 	if !l.cfg.checkSchema {
@@ -199,171 +224,209 @@ func (l *Linter) LintContent(content string, file string) LintResult {
 	if schema == "" {
 		schema = l.cfg.schemaResolver.Resolve(content, file)
 	}
-	if schema == "" || data == nil || (l.cfg.schema == "" && schema == SchemaNone) {
-		return LintResult{File: file, Valid: true, HasSchema: true}
+	// A document without content, such as a file with only comments, has nothing to validate.
+	// A document can opt out with "$schema: none", unless a schema was forced on every file.
+	if schema == "" || isEmptyDocument(data) || (l.cfg.schema == "" && schema == SchemaNone) {
+		return LintResult{File: file, Valid: true, schemaReported: true}
 	}
 
+	// Unless the validation is required, a schema that is not a local file is skipped, for example a
+	// generated one that does not exist yet.
 	if !l.cfg.requireSchema && !isLocalSchemaFile(schema) {
-		return LintResult{File: file, Valid: true, HasSchema: true, UnavailableSchema: schema}
+		return LintResult{File: file, Valid: true, UnavailableSchema: schema, schemaReported: true}
 	}
 
-	// Re-parse keeping unquoted dates as strings so JSON Schema tools see them
-	// as strings while invalid dates were already caught above.
-	schemaFlags := ParseConstant | ParseObjectForMap | parseDateTimeAsString
-	if l.cfg.parseTags {
-		schemaFlags |= ParseCustomTags
-	}
-	schemaData, err := l.parser.Parse(content, schemaFlags)
+	// Unquoted dates are validated as strings, as JSON Schema tools such as yaml-language-server read
+	// them. The parse above still reports an invalid date, such as 2024-50-50, as a syntax error.
+	schemaData, err := l.parser.Parse(content, flags|parseDateTimeAsString)
 	if err != nil {
-		line := 0
-		var pe *ParseError
-		if errors.As(err, &pe) {
-			line = pe.GetParsedLine()
-		}
-		return LintResult{
-			File:    file,
-			Line:    line,
-			Valid:   false,
-			Message: err.Error(),
-		}
+		// Keys that only differ as a date and a string, such as 2026-06-15 and "2026-06-15", become
+		// duplicates.
+		return LintResult{File: file, Line: parsedLine(err), Valid: false, Message: err.Error()}
 	}
 
-	schemaErrors, err := l.cfg.schemaValidator.Validate(schemaData, schema, content)
+	violations, err := l.cfg.schemaValidator.Validate(schemaData, schema, content)
 	if err != nil {
+		// An unresolvable or invalid schema fails this file only, not the whole run.
+		return LintResult{File: file, Valid: false, Message: err.Error(), Schema: schema, schemaReported: true}
+	}
+	if len(violations) > 0 {
+		messages := make([]string, len(violations))
+		for i, violation := range violations {
+			messages[i] = violation.Message
+		}
 		return LintResult{
-			File:      file,
-			Line:      0,
-			Valid:     false,
-			Message:   err.Error(),
-			Schema:    schema,
-			HasSchema: true,
+			File:           file,
+			Line:           violations[0].Line,
+			Valid:          false,
+			Message:        strings.Join(messages, "\n"),
+			Schema:         schema,
+			schemaReported: true,
 		}
 	}
 
-	if len(schemaErrors) > 0 {
-		msgs := make([]string, len(schemaErrors))
-		for i, se := range schemaErrors {
-			msgs[i] = se.Message
-		}
-		return LintResult{
-			File:      file,
-			Line:      schemaErrors[0].Line,
-			Valid:     false,
-			Message:   strings.Join(msgs, "\n"),
-			Schema:    schema,
-			HasSchema: true,
-		}
-	}
+	return LintResult{File: file, Valid: true, Schema: schema, schemaReported: true}
+}
 
-	return LintResult{
-		File:      file,
-		Valid:     true,
-		Schema:    schema,
-		HasSchema: true,
+func parsedLine(err error) int {
+	var parseErr *ParseError
+	if errors.As(err, &parseErr) {
+		return parseErr.GetParsedLine()
+	}
+	return 0
+}
+
+// isEmptyDocument reports whether a parsed document has no content at all: PHP's null, which a
+// file with only comments parses to.
+func isEmptyDocument(data any) bool {
+	switch value := data.(type) {
+	case nil:
+		return true
+	case *Map:
+		return value == nil
+	case *Object:
+		return value == nil
+	default:
+		return false
 	}
 }
 
-// LintReader reads YAML content from r (bounded by the parser's MaxInputBytes)
-// and validates it as STDIN input.
+// LintReader reads YAML from r, such as standard input, and validates it
+// (LintCommand::validate() on `file_get_contents("php://stdin")`).
+//
+// At most one byte more than the parser's input limit is read: larger input is reported as invalid
+// without being loaded.
 func (l *Linter) LintReader(r io.Reader) (LintResult, error) {
 	if r == nil {
-		return LintResult{}, fmt.Errorf("%w: nil reader", ErrInvalidArgument)
+		return LintResult{}, &lintRejected{"nil reader", ErrInvalidArgument}
 	}
-	var data []byte
-	var err error
-	if l.parser.cfg.maxInputBytes > 0 {
-		data, err = io.ReadAll(io.LimitReader(r, l.parser.cfg.maxInputBytes+1))
-	} else {
-		data, err = io.ReadAll(r)
-	}
+	data, err := readAtMost(r, l.parser.cfg.maxInputBytes)
 	if err != nil {
 		return LintResult{}, fmt.Errorf("%w: %v", ErrRuntime, err)
+	}
+	if oversized(data, l.parser.cfg.maxInputBytes) {
+		return notParsed("", oversizedInputStream(l.parser.cfg.maxInputBytes)), nil
 	}
 	return l.LintContent(string(data), ""), nil
 }
 
+// LintArguments lints what a `lint:yaml` run names: files, directories, or "-" for standard input
+// (LintCommand::execute()).
+//
+// It returns the RuntimeException PHP's command throws for no argument or for a path that cannot be
+// read, in its words.
+func (l *Linter) LintArguments(filenames []string, stdin io.Reader) ([]LintResult, error) {
+	if len(filenames) == 1 && filenames[0] == "-" {
+		result, err := l.LintReader(stdin)
+		if err != nil {
+			return nil, err
+		}
+		return []LintResult{result}, nil
+	}
+	if len(filenames) == 0 {
+		return nil, &lintRejected{"Please provide a filename or pipe file content to STDIN.", ErrRuntime}
+	}
+	return l.LintPaths(filenames...)
+}
+
 // LintPaths validates one or more file or directory paths, expanding
 // directories recursively for .yml and .yaml files while honoring configured
-// excludes (LintCommand::execute).
+// excludes (LintCommand::execute()).
+//
+// A directory's files are reported sorted by path; PHP reports them in the order the filesystem
+// lists them.
 func (l *Linter) LintPaths(paths ...string) ([]LintResult, error) {
-	if len(paths) == 0 {
-		return nil, fmt.Errorf("%w: please provide a filename or pipe file content to STDIN", ErrRuntime)
+	excluded := make(map[string]bool, len(l.cfg.excludes))
+	for _, path := range l.cfg.excludes {
+		excluded[path] = true
 	}
 
-	excludes := make(map[string]struct{}, len(l.cfg.excludes))
-	for _, ex := range l.cfg.excludes {
-		excludes[ex] = struct{}{}
-	}
-
-	results := make([]LintResult, 0)
-	for _, p := range paths {
-		if strings.ContainsRune(p, '\x00') {
-			return nil, fmt.Errorf(`%w: file or directory "%s" is not readable`, ErrRuntime, p)
-		}
-		info, err := os.Stat(p)
+	var results []LintResult
+	for _, path := range paths {
+		files, err := collectYAMLFiles(path)
 		if err != nil {
-			return nil, fmt.Errorf(`%w: file or directory "%s" is not readable`, ErrRuntime, p)
+			return nil, notReadable(path)
 		}
-		if !info.IsDir() {
-			if _, excluded := excludes[p]; excluded {
+		for _, file := range files {
+			if excluded[file] {
 				continue
 			}
-			res, err := l.lintRegularFile(p)
+			result, err := l.lintFile(file)
 			if err != nil {
 				return nil, err
 			}
-			results = append(results, res)
-			continue
-		}
-
-		files, err := collectYAMLFiles(p)
-		if err != nil {
-			return nil, fmt.Errorf(`%w: file or directory "%s" is not readable`, ErrRuntime, p)
-		}
-		for _, f := range files {
-			if _, excluded := excludes[f]; excluded {
-				continue
-			}
-			res, err := l.lintRegularFile(f)
-			if err != nil {
-				return nil, err
-			}
-			results = append(results, res)
+			results = append(results, result)
 		}
 	}
-
 	return results, nil
 }
 
-func (l *Linter) lintRegularFile(path string) (LintResult, error) {
-	f, err := os.Open(path)
+// lintFile reads a file up to the input limit plus one byte and validates it.
+func (l *Linter) lintFile(path string) (LintResult, error) {
+	file, err := os.Open(path)
 	if err != nil {
-		return LintResult{}, fmt.Errorf(`%w: file or directory "%s" is not readable`, ErrRuntime, path)
+		return LintResult{}, notReadable(path)
 	}
-	defer f.Close()
-
-	var data []byte
-	if l.parser.cfg.maxInputBytes > 0 {
-		data, err = io.ReadAll(io.LimitReader(f, l.parser.cfg.maxInputBytes+1))
-	} else {
-		data, err = io.ReadAll(f)
-	}
+	defer file.Close()
+	data, err := readAtMost(file, l.parser.cfg.maxInputBytes)
 	if err != nil {
-		return LintResult{}, fmt.Errorf(`%w: file or directory "%s" is not readable`, ErrRuntime, path)
+		return LintResult{}, notReadable(path)
+	}
+	if oversized(data, l.parser.cfg.maxInputBytes) {
+		return notParsed(path, oversizedInputStream(l.parser.cfg.maxInputBytes)), nil
 	}
 	return l.LintContent(string(data), path), nil
 }
 
-func collectYAMLFiles(root string) ([]string, error) {
-	visited := make(map[string]bool)
-	files := make([]string, 0)
-	if err := walkYAMLDir(root, visited, &files); err != nil {
+func notReadable(path string) error {
+	return &lintRejected{fmt.Sprintf("File or directory %q is not readable.", path), ErrRuntime}
+}
+
+// The result for input that was rejected before it reached the parser. PHP reports a ParseException
+// without a line the same way: as an invalid file at line -1.
+func notParsed(file, message string) LintResult {
+	return LintResult{File: file, Line: -1, Valid: false, Message: message}
+}
+
+// readAtMost reads up to limit+1 bytes when limit is positive, and everything when it is not.
+func readAtMost(r io.Reader, limit int64) ([]byte, error) {
+	if limit <= 0 {
+		return io.ReadAll(r)
+	}
+	return io.ReadAll(io.LimitReader(r, limit+1))
+}
+
+func oversized(data []byte, limit int64) bool {
+	return limit > 0 && int64(len(data)) > limit
+}
+
+func oversizedInputStream(limit int64) string {
+	return fmt.Sprintf("YAML input size exceeds maximum allowed limit of %d bytes.", limit)
+}
+
+func collectYAMLFiles(path string) ([]string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
 		return nil, err
 	}
+	if info.Mode().IsRegular() {
+		return []string{path}, nil
+	}
+	var files []string
+	if err := walkYAMLDir(path, make(map[string]bool), &files, 0); err != nil {
+		return nil, err
+	}
+	sort.Strings(files)
 	return files, nil
 }
 
-func walkYAMLDir(dir string, visited map[string]bool, files *[]string) error {
+// walkYAMLDir lists the .yml and .yaml files below dir, following symbolic links as PHP's command
+// does. A directory reached twice and a depth past 64 end the walk: PHP's iterator has no such
+// stop and follows a link loop until the system refuses.
+func walkYAMLDir(dir string, visited map[string]bool, files *[]string, depth int) error {
+	if depth > 64 {
+		return nil
+	}
 	realDir, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		return err
@@ -378,124 +441,132 @@ func walkYAMLDir(dir string, visited map[string]bool, files *[]string) error {
 		return err
 	}
 	for _, entry := range entries {
-		fullPath := filepath.Join(dir, entry.Name())
-		info, err := os.Stat(fullPath)
+		// The path as PHP's iterator prints it: the directory joined by a slash, not cleaned.
+		full := dir + "/" + entry.Name()
+		info, err := os.Stat(full)
 		if err != nil {
 			continue
 		}
-		if info.IsDir() {
-			if err := walkYAMLDir(fullPath, visited, files); err != nil {
+		switch {
+		case info.IsDir():
+			if err := walkYAMLDir(full, visited, files, depth+1); err != nil {
 				return err
 			}
-			continue
-		}
-		if info.Mode()&fs.ModeType != 0 {
-			continue
-		}
-		ext := strings.TrimPrefix(filepath.Ext(entry.Name()), ".")
-		if ext == "yml" || ext == "yaml" {
-			*files = append(*files, fullPath)
+		case info.Mode().IsRegular():
+			if hasYAMLExtension(entry.Name()) {
+				*files = append(*files, full)
+			}
 		}
 	}
 	return nil
 }
 
+// hasYAMLExtension reports a name ending in ".yml" or ".yaml", as PHP's command lists them. The
+// comparison is case-sensitive, as PHP's is.
+func hasYAMLExtension(name string) bool {
+	ext := filepath.Ext(name)
+	return ext == ".yml" || ext == ".yaml"
+}
+
+// isLocalSchemaFile reports whether a schema location, a path or a URI as the resolver returns it,
+// is an existing local file (LintCommand::isLocalFile()).
 func isLocalSchemaFile(schema string) bool {
 	if strings.HasPrefix(schema, "http://") || strings.HasPrefix(schema, "https://") {
 		return false
 	}
 	if strings.HasPrefix(schema, "file:") {
-		p, ok := FileUriToPath(schema)
+		path, ok := FileUriToPath(schema)
 		if !ok {
 			return false
 		}
-		schema = p
+		schema = path
 	}
+	// Unlike os.Stat on the raw name, realpath does not go through stream wrappers.
 	if strings.ContainsRune(schema, '\x00') {
 		return false
 	}
-	resolved, err := filepath.EvalSymlinks(schema)
+	path, err := canonicalPath(schema)
 	if err != nil {
 		return false
 	}
-	info, err := os.Stat(resolved)
+	info, err := os.Stat(path)
 	return err == nil && info.Mode().IsRegular()
 }
 
 // FormatLintResults formats lint results in the requested format ("txt",
-// "json", "github", or "gitlab") and returns the formatted string, process exit
-// code (0 if all valid, 1 if any invalid), and any format error.
+// "json", "github", or "gitlab") and returns the formatted string, the exit
+// code (0 if all valid, 1 if any invalid), and the error for an unknown format.
+//
+// The wording is PHP's. The text formats do not draw the console blocks of SymfonyStyle, the JSON
+// report keeps characters outside ASCII where PHP escapes them, and a GitLab fingerprint is a
+// 64-bit FNV-1a hash where PHP's is XXH3.
 func FormatLintResults(results []LintResult, format LintFormat, verbose bool, baseDir string) (string, int, error) {
 	switch format {
 	case LintFormatTxt:
-		out, code := formatLintTxt(results, false, verbose, baseDir)
-		return out, code, nil
+		return formatLintTxt(results, false, verbose, baseDir), exitCode(results), nil
 	case LintFormatGitHub:
-		out, code := formatLintTxt(results, true, verbose, baseDir)
-		return out, code, nil
+		return formatLintTxt(results, true, verbose, baseDir), exitCode(results), nil
 	case LintFormatJSON:
-		out, code, err := formatLintJSON(results)
-		return out, code, err
+		text, err := formatLintJSON(results)
+		return text, exitCode(results), err
 	case LintFormatGitLab:
-		out, code, err := formatLintGitLab(results)
-		return out, code, err
+		text, err := formatLintGitLab(results)
+		return text, exitCode(results), err
 	default:
-		return "", 1, fmt.Errorf(`%w: supported formats are "txt", "json", "github", "gitlab"`, ErrInvalidArgument)
+		return "", 1, &lintRejected{`Supported formats are "txt", "json", "github", "gitlab".`, ErrInvalidArgument}
 	}
 }
 
-func formatLintTxt(results []LintResult, githubAnnotations bool, verbose bool, baseDir string) (string, int) {
-	var sb strings.Builder
+// exitCode is the command's exit code: 0 when every file is valid, 1 otherwise.
+func exitCode(results []LintResult) int {
+	for _, result := range results {
+		if !result.Valid {
+			return 1
+		}
+	}
+	return 0
+}
+
+func formatLintTxt(results []LintResult, githubAnnotations, verbose bool, baseDir string) string {
+	var out strings.Builder
 	errored := 0
 	suggestTags := false
 	anySchema := false
 
-	for _, r := range results {
-		if r.Schema != "" {
-			anySchema = true
-		}
+	for _, result := range results {
 		comment := ""
-		if verbose && r.HasSchema {
+		if verbose && result.schemaReported {
 			switch {
-			case r.Schema != "":
-				comment = fmt.Sprintf(" (validated against %s)", relativizeSchemaPath(r.Schema, baseDir))
-			case r.UnavailableSchema != "":
-				comment = fmt.Sprintf(" (schema %s not available)", relativizeSchemaPath(r.UnavailableSchema, baseDir))
+			case result.Schema != "":
+				comment = " (validated against " + relativizeSchemaPath(result.Schema, baseDir) + ")"
+			case result.UnavailableSchema != "":
+				comment = " (schema " + relativizeSchemaPath(result.UnavailableSchema, baseDir) + " not available)"
 			default:
 				comment = " (no schema)"
 			}
 		}
+		anySchema = anySchema || result.Schema != ""
 
-		if r.Valid && verbose {
-			sb.WriteString("OK")
-			if r.File != "" {
-				sb.WriteString(" in ")
-				sb.WriteString(r.File)
-			}
-			sb.WriteString(comment)
-			sb.WriteByte('\n')
-		} else if !r.Valid {
+		named := ""
+		if result.File != "" {
+			named = " in " + result.File
+		}
+		switch {
+		case result.Valid && verbose:
+			out.WriteString("OK" + named + comment + "\n")
+		case !result.Valid:
 			errored++
-			sb.WriteString("ERROR")
-			if r.File != "" {
-				sb.WriteString(" in ")
-				sb.WriteString(r.File)
-			}
-			sb.WriteString(comment)
-			sb.WriteByte('\n')
-			sb.WriteString(" >> ")
-			sb.WriteString(r.Message)
-			sb.WriteByte('\n')
-
-			if strings.Contains(r.Message, "PARSE_CUSTOM_TAGS") {
+			out.WriteString("ERROR" + named + comment + "\n")
+			out.WriteString(" >> " + result.Message + "\n")
+			if strings.Contains(result.Message, "PARSE_CUSTOM_TAGS") {
 				suggestTags = true
 			}
 			if githubAnnotations {
-				file := r.File
+				file := result.File
 				if file == "" {
 					file = "php://stdin"
 				}
-				sb.WriteString(fmt.Sprintf("::error file=%s,line=%d::%s\n", escapeGitHubProp(file), r.Line, escapeGitHubData(r.Message)))
+				fmt.Fprintf(&out, "::error file=%s,line=%d,col=0::%s\n", escapeGitHubProperty(file), result.Line, escapeGitHubData(result.Message))
 			}
 		}
 	}
@@ -505,124 +576,131 @@ func formatLintTxt(results []LintResult, githubAnnotations bool, verbose bool, b
 		if anySchema {
 			suffix = " and conform to the schema"
 		}
-		sb.WriteString(fmt.Sprintf("All %d YAML files contain valid syntax%s.\n", len(results), suffix))
-		return sb.String(), 0
+		fmt.Fprintf(&out, "All %d YAML files contain valid syntax%s.\n", len(results), suffix)
+		return out.String()
 	}
 
-	tagHint := ""
+	hint := ""
 	if suggestTags {
-		tagHint = " Use the --parse-tags option if you want parse custom tags."
+		hint = " Use the --parse-tags option if you want parse custom tags."
 	}
-	sb.WriteString(fmt.Sprintf("%d YAML files have valid syntax and %d contain errors.%s\n", len(results)-errored, errored, tagHint))
-	return sb.String(), 1
+	fmt.Fprintf(&out, "%d YAML files have valid syntax and %d contain errors.%s\n", len(results)-errored, errored, hint)
+	return out.String()
 }
 
-func formatLintJSON(results []LintResult) (string, int, error) {
-	errored := 0
-	out := make([]map[string]any, len(results))
-	for i, r := range results {
-		entry := map[string]any{
-			"file":  r.File,
-			"valid": r.Valid,
-		}
-		if !r.Valid {
-			errored++
-			entry["line"] = r.Line
-			msg := r.Message
-			if strings.Contains(msg, "PARSE_CUSTOM_TAGS") {
-				msg += " Use the --parse-tags option if you want parse custom tags."
-			}
-			entry["message"] = msg
-		}
-		if r.HasSchema {
-			if r.Schema != "" {
-				entry["schema"] = r.Schema
-			} else {
-				entry["schema"] = nil
-			}
-		}
-		out[i] = entry
-	}
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "    ")
-	if err := enc.Encode(out); err != nil {
-		return "", 1, err
-	}
-	exitCode := 0
-	if errored > 0 {
-		exitCode = 1
-	}
-	return buf.String(), exitCode, nil
+// jsonLintRow is one file in the JSON report, with PHP's keys in PHP's order.
+type jsonLintRow struct {
+	File    string          `json:"file"`
+	Line    *int            `json:"line,omitempty"`
+	Valid   bool            `json:"valid"`
+	Message *string         `json:"message,omitempty"`
+	Schema  json.RawMessage `json:"schema,omitempty"`
 }
 
-func formatLintGitLab(results []LintResult) (string, int, error) {
-	type glLines struct {
+// formatLintJSON is PHP's LintCommand::displayJson().
+func formatLintJSON(results []LintResult) (string, error) {
+	// PHP indents JSON by four spaces.
+	const indent = "    "
+	rows := make([]jsonLintRow, len(results))
+	for i, result := range results {
+		row := jsonLintRow{File: result.File, Valid: result.Valid}
+		if !result.Valid {
+			line := result.Line
+			row.Line = &line
+			message := result.Message
+			if strings.Contains(message, "PARSE_CUSTOM_TAGS") {
+				message += " Use the --parse-tags option if you want parse custom tags."
+			}
+			row.Message = &message
+		}
+		if result.Schema != "" {
+			encoded, err := json.Marshal(result.Schema)
+			if err != nil {
+				return "", err
+			}
+			row.Schema = encoded
+		} else if result.schemaReported && result.Valid {
+			// A file that passed the schema check names the schema it was checked against, as null
+			// when it had none.
+			row.Schema = json.RawMessage("null")
+		}
+		rows[i] = row
+	}
+
+	var out strings.Builder
+	encoder := json.NewEncoder(&out)
+	encoder.SetEscapeHTML(false)
+	encoder.SetIndent("", indent)
+	if err := encoder.Encode(rows); err != nil {
+		return "", err
+	}
+	return out.String(), nil
+}
+
+// formatLintGitLab is PHP's LintCommand::displayGitlab().
+func formatLintGitLab(results []LintResult) (string, error) {
+	type reportLines struct {
 		Begin int `json:"begin"`
 	}
-	type glLocation struct {
-		Path  string  `json:"path"`
-		Lines glLines `json:"lines"`
+	type reportLocation struct {
+		Path  string      `json:"path"`
+		Lines reportLines `json:"lines"`
 	}
-	type glIssue struct {
-		Description string     `json:"description"`
-		CheckName   string     `json:"check_name"`
-		Fingerprint string     `json:"fingerprint"`
-		Severity    string     `json:"severity"`
-		Location    glLocation `json:"location"`
+	type reportIssue struct {
+		Description string         `json:"description"`
+		CheckName   string         `json:"check_name"`
+		Fingerprint string         `json:"fingerprint"`
+		Severity    string         `json:"severity"`
+		Location    reportLocation `json:"location"`
 	}
 
-	issues := make([]glIssue, 0)
-	for _, r := range results {
-		if r.Valid {
+	issues := make([]reportIssue, 0)
+	for _, result := range results {
+		if result.Valid {
 			continue
 		}
-		file := r.File
+		file := result.File
 		if file == "" {
 			file = "php://stdin"
 		}
-		sum := sha256.Sum256([]byte(fmt.Sprintf("yaml-lint:%s:%d:%s", file, r.Line, r.Message)))
-		issues = append(issues, glIssue{
-			Description: r.Message,
+		issues = append(issues, reportIssue{
+			Description: result.Message,
 			CheckName:   "yaml-lint",
-			Fingerprint: hex.EncodeToString(sum[:]),
+			Fingerprint: lintFingerprint(file, result.Line, result.Message),
 			Severity:    "major",
-			Location: glLocation{
-				Path:  file,
-				Lines: glLines{Begin: r.Line},
-			},
+			Location:    reportLocation{Path: file, Lines: reportLines{Begin: result.Line}},
 		})
 	}
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "    ")
-	if err := enc.Encode(issues); err != nil {
-		return "", 1, err
+
+	var out strings.Builder
+	encoder := json.NewEncoder(&out)
+	encoder.SetEscapeHTML(false)
+	encoder.SetIndent("", "    ")
+	if err := encoder.Encode(issues); err != nil {
+		return "", err
 	}
-	exitCode := 0
-	if len(issues) > 0 {
-		exitCode = 1
-	}
-	return buf.String(), exitCode, nil
+	return out.String(), nil
+}
+
+// lintFingerprint identifies a finding across runs.
+func lintFingerprint(path string, line int, message string) string {
+	hash := fnv.New64a()
+	fmt.Fprintf(hash, "%s:%d:%s", path, line, message)
+	return fmt.Sprintf("%016x", hash.Sum64())
 }
 
 func relativizeSchemaPath(schema, baseDir string) string {
 	base := strings.ReplaceAll(baseDir, `\`, "/")
-	norm := strings.ReplaceAll(schema, `\`, "/")
-	if base != "" && strings.HasPrefix(norm, base+"/") {
-		return schema[len(base)+1:]
+	if base == "" || !strings.HasPrefix(strings.ReplaceAll(schema, `\`, "/"), base+"/") {
+		return schema
 	}
-	return schema
+	return schema[len(base)+1:]
 }
 
-func escapeGitHubProp(s string) string {
-	r := strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A", ":", "%3A", ",", "%2C")
-	return r.Replace(s)
+func escapeGitHubProperty(s string) string {
+	return strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A", ":", "%3A", ",", "%2C").Replace(s)
 }
 
 func escapeGitHubData(s string) string {
-	r := strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A")
-	return r.Replace(s)
+	return strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A").Replace(s)
 }

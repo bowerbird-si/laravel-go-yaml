@@ -12,8 +12,8 @@ url = "https://github.com/symfony/yaml"
 [fixtures]
 # The fixtures come from their owner, the Rust port of symfony/yaml.
 # `scripts/kit parity sync` copies them into `path`; ability ids are shared.
-count = 235
-source = "github.com/bowerbird-si/laravel-rust-yaml@ac86f8343f0a678423d65edb9317782ad8ee9697:conformance/fixtures"
+count = 317
+source = "github.com/bowerbird-si/laravel-rust-yaml@8e73ad223105ed26a3416cbb0e1558dc4871f876:conformance/fixtures"
 path = "testdata/conformance"
 
 [parity]
@@ -341,3 +341,9 @@ tests = [
   "schema_lint_test.go::TestSchemaValidatorAndLocateLine",
   "security_test.go::TestSecuritySchemaRejectsRemoteAndNonLocalURIs",
 ]
+
+[[ability]]
+id = "schema.validator.keywords"
+upstream = "The keywords of PHP's validator (opis/json-schema 2.6) the port does not check yet: pattern, patternProperties, propertyNames, format, contentMediaType, contentEncoding, contentSchema, multipleOf, contains, prefixItems, additionalItems, dependentRequired, dependentSchemas, if, then, else, unevaluatedItems, unevaluatedProperties, and the validation of the schema itself"
+status = "planned"
+core = false

@@ -58,7 +58,7 @@ func WithMaxAliasesForCollections(n int) ParserOption {
 }
 
 // WithMaxInputBytes sets the maximum YAML input size in bytes. Set to 0 to
-// disable the input size cap. Defaults to DefaultMaxInputBytes (10 MiB).
+// disable the input size cap. Defaults to DefaultMaxInputBytes (16 MiB).
 func WithMaxInputBytes(n int64) ParserOption {
 	return func(c *parserConfig) { c.maxInputBytes = n }
 }

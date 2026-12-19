@@ -32,7 +32,7 @@ of `symfony/yaml` v8.2.1.
   - `WithMaxNodes` (default `250_000`) bounds total parsed collection entries across a document.
   - `WithMaxExpandedBytes` (default `64 MiB`) bounds total bytes expanded across aliases, including
     repeated scalar aliases.
-  - `WithMaxInputBytes` (default `10 MiB`) rejects oversized strings and bounds `ParseFile` /
+  - `WithMaxInputBytes` (default `16 MiB`) rejects oversized strings and bounds `ParseFile` /
     `LintReader` reads via `io.LimitReader` before parsing starts.
   - `ParseExceptionOnAlias` (`Yaml::PARSE_EXCEPTION_ON_ALIAS`) disables aliases completely when not needed.
 

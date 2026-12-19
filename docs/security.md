@@ -10,7 +10,7 @@ Report vulnerabilities privately through GitHub using [SECURITY.md](../SECURITY.
 
 | Option | Default | Protects against |
 | --- | --- | --- |
-| `WithMaxInputBytes` | 10 MiB | Oversized strings and files (`ParseFile` uses `io.LimitReader`) |
+| `WithMaxInputBytes` | 16 MiB | Oversized strings and files (`ParseFile` uses `io.LimitReader`) |
 | `WithMaxNestingLevel` | 128 | Stack exhaustion from deeply nested blocks or flow collections |
 | `WithMaxAliasesForCollections` | 128 | Excessive collection alias expansion |
 | `WithMaxExpandedNodes` | 100,000 | Exponential alias expansion ("billion laughs") |

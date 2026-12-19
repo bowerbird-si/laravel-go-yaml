@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -225,6 +226,9 @@ func TestConformancePHPFixtures(t *testing.T) {
 						t.Fatalf("[%s] schema header mismatch: got %q, want %q", id, got, want)
 					}
 
+				case "lint":
+					runLintConformanceCase(t, id, cMap, out)
+
 				default:
 					t.Fatalf("[%s] unknown op %q", id, op)
 				}
@@ -232,9 +236,232 @@ func TestConformancePHPFixtures(t *testing.T) {
 		}
 	}
 
-	if total != 235 {
-		t.Fatalf("expected 235 conformance cases, ran %d", total)
+	if total != 317 {
+		t.Fatalf("expected 317 conformance cases, ran %d", total)
 	}
+}
+
+// runLintConformanceCase runs one case of the `lint:yaml` fixtures: it writes the case's files
+// into a fresh directory, as the PHP generator did, and runs the port there.
+func runLintConformanceCase(t *testing.T, id string, cMap, out map[string]any) {
+	t.Helper()
+	dir := enterLintCase(t, id, cMap)
+
+	actual := map[string]any{"exit_code": 255}
+	options, _ := cMap["options"].(map[string]any)
+	linter, err := newLintConformanceLinter(options)
+	if err == nil {
+		var targets []string
+		if list, ok := cMap["targets"].([]any); ok {
+			for _, target := range list {
+				targets = append(targets, target.(string))
+			}
+		}
+		stdin, _ := cMap["stdin"].(string)
+		results, runErr := linter.LintArguments(targets, strings.NewReader(stdin))
+		if runErr != nil {
+			err = runErr
+		} else {
+			var format yaml.LintFormat = yaml.LintFormatTxt
+			if name, ok := options["format"].(string); ok {
+				format, err = yaml.ParseLintFormat(name)
+			}
+			if err == nil {
+				verbose, _ := options["verbose"].(bool)
+				text, code, formatErr := yaml.FormatLintResults(results, format, verbose, dir)
+				err = formatErr
+				actual["exit_code"] = code
+				// A schema that could not be loaded is named by its real path; the fixture has a placeholder.
+				report := strings.ReplaceAll(text, dir, "<dir>")
+				actual["text"] = report
+				if format == yaml.LintFormatJSON && err == nil {
+					if rows, jsonErr := decodeJSONList(report); jsonErr == nil {
+						actual["json"] = rows
+					}
+				}
+			}
+		}
+	}
+	if err != nil {
+		actual["error"] = err.Error()
+	}
+
+	if expected, ok := out["error"].(map[string]any); ok {
+		message, _ := expected["message"].(string)
+		if actual["error"] != message {
+			t.Fatalf("[%s] the rejected command's message: got %v, want %q", id, actual["error"], message)
+		}
+		return
+	}
+	if actual["error"] != nil {
+		t.Fatalf("[%s] the command was rejected: %v", id, actual["error"])
+	}
+	expectedExitCode := int(out["exit_code"].(float64))
+	if actual["exit_code"] != expectedExitCode {
+		t.Fatalf("[%s] exit code: got %v, want %v; the port answered %q", id, actual["exit_code"], expectedExitCode, actual["text"])
+	}
+
+	formatName, _ := cMap["options"].(map[string]any)["format"].(string)
+	switch yaml.LintFormat(formatName) {
+	case yaml.LintFormatJSON:
+		expectedRows, ok := out["json"].([]any)
+		if !ok {
+			t.Fatalf("[%s] the fixture has no JSON rows", id)
+		}
+		sortLintRows(expectedRows)
+		actualRows, _ := actual["json"].([]any)
+		sortLintRows(actualRows)
+		if !reflect.DeepEqual(actualRows, expectedRows) {
+			got, _ := json.Marshal(actualRows)
+			want, _ := json.Marshal(expectedRows)
+			t.Fatalf("[%s] JSON report rows:\n got: %s\nwant: %s", id, got, want)
+		}
+		// PHP escapes characters outside ASCII in JSON as \uXXXX; the port keeps them.
+		expectedText, _ := out["json_text"].(string)
+		if text, _ := actual["text"].(string); !strings.Contains(expectedText, "\\u") && text != expectedText {
+			t.Fatalf("[%s] JSON report text:\n got: %q\nwant: %q", id, text, expectedText)
+		}
+	case yaml.LintFormatGitLab:
+		expectedReport, err := decodeJSONList(out["stdout"].(string))
+		if err != nil {
+			t.Fatalf("[%s] the fixture's GitLab report: %v", id, err)
+		}
+		actualReport, err := decodeJSONList(actual["text"].(string))
+		if err != nil {
+			t.Fatalf("[%s] the port's GitLab report: %v", id, err)
+		}
+		// A GitLab fingerprint identifies a finding across runs; the port's hash is its own.
+		withoutLintFingerprints(expectedReport)
+		withoutLintFingerprints(actualReport)
+		if !reflect.DeepEqual(actualReport, expectedReport) {
+			got, _ := json.Marshal(actualReport)
+			want, _ := json.Marshal(expectedReport)
+			t.Fatalf("[%s] GitLab report:\n got: %s\nwant: %s", id, got, want)
+		}
+	default:
+		// The wording is PHP's; the layout of the console blocks is the console's own.
+		text, _ := actual["text"].(string)
+		expectedText, _ := out["stdout"].(string)
+		for _, line := range strings.Split(expectedText, "\n") {
+			if message, ok := strings.CutPrefix(line, "  >> "); ok && !strings.Contains(text, message) {
+				t.Fatalf("[%s] the report must contain %q; the port answered %q", id, message, text)
+			}
+		}
+		if yaml.LintFormat(formatName) == yaml.LintFormatGitHub && !reflect.DeepEqual(githubAnnotations(text), githubAnnotations(expectedText)) {
+			t.Fatalf("[%s] GitHub annotations:\n got: %q\nwant: %q", id, githubAnnotations(text), githubAnnotations(expectedText))
+		}
+	}
+}
+
+// enterLintCase writes the case's files into a fresh directory and makes it the working directory
+// until the test ends.
+func enterLintCase(t *testing.T, id string, cMap map[string]any) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, key := range []string{"files", "files_b64"} {
+		files, _ := cMap[key].(map[string]any)
+		names := make([]string, 0, len(files))
+		for name := range files {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			if strings.Contains(name, "..") {
+				t.Fatalf("[%s] a lint file name cannot contain '..': %s", id, name)
+			}
+			content, _ := files[name].(string)
+			data := []byte(content)
+			if key == "files_b64" {
+				decoded, err := base64.StdEncoding.DecodeString(content)
+				if err != nil {
+					t.Fatalf("[%s] bad %s for %s: %v", id, key, name, err)
+				}
+				data = decoded
+			}
+			path := filepath.Join(dir, filepath.FromSlash(name))
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatalf("[%s] create the folder of %s: %v", id, name, err)
+			}
+			if err := os.WriteFile(path, data, 0o644); err != nil {
+				t.Fatalf("[%s] write %s: %v", id, name, err)
+			}
+		}
+	}
+	t.Chdir(dir)
+	return dir
+}
+
+// newLintConformanceLinter is the linter a `lint:yaml` invocation with these options uses.
+func newLintConformanceLinter(options map[string]any) (*yaml.Linter, error) {
+	var opts []yaml.LintOption
+	if parseTags, _ := options["parse_tags"].(bool); parseTags {
+		opts = append(opts, yaml.WithLintParseTags(true))
+	}
+	// As in PHP: an explicit --check-schema, or --schema, fails when the validation cannot run.
+	if checkSchema, ok := options["check_schema"].(bool); ok {
+		opts = append(opts, yaml.WithLintCheckSchema(checkSchema), yaml.WithLintRequireSchema(checkSchema))
+	}
+	if schema, _ := options["schema"].(string); schema != "" {
+		opts = append(opts, yaml.WithLintSchema(schema), yaml.WithLintRequireSchema(true))
+	}
+	if excludes, ok := options["exclude"].([]any); ok {
+		paths := make([]string, 0, len(excludes))
+		for _, exclude := range excludes {
+			paths = append(paths, exclude.(string))
+		}
+		opts = append(opts, yaml.WithLintExcludes(paths...))
+	}
+	return yaml.NewLinter(opts...)
+}
+
+// sortLintRows orders report rows as the fixture does: PHP lists a directory's files in the order
+// the file system returns them, which is not part of the behaviour.
+func sortLintRows(rows []any) {
+	rowLess := func(a, b any) bool {
+		x, y := a.(map[string]any), b.(map[string]any)
+		fileX, _ := x["file"].(string)
+		fileY, _ := y["file"].(string)
+		if fileX != fileY {
+			return fileX < fileY
+		}
+		validX, _ := x["valid"].(bool)
+		validY, _ := y["valid"].(bool)
+		if validX != validY {
+			return !validX
+		}
+		lineX, _ := x["line"].(float64)
+		lineY, _ := y["line"].(float64)
+		return lineX < lineY
+	}
+	sort.SliceStable(rows, func(i, j int) bool { return rowLess(rows[i], rows[j]) })
+}
+
+func withoutLintFingerprints(report []any) {
+	for _, item := range report {
+		delete(item.(map[string]any), "fingerprint")
+	}
+}
+
+// githubAnnotations are the lines of a report that a CI provider reads.
+func githubAnnotations(text string) []string {
+	var annotations []string
+	for _, line := range strings.Split(text, "\n") {
+		if strings.HasPrefix(line, "::") {
+			annotations = append(annotations, line)
+		}
+	}
+	return annotations
+}
+
+func decodeJSONList(text string) ([]any, error) {
+	var list []any
+	if err := json.Unmarshal([]byte(text), &list); err != nil {
+		return nil, err
+	}
+	if list == nil {
+		list = []any{}
+	}
+	return list, nil
 }
 
 func encodeConformanceWire(v any) map[string]any {

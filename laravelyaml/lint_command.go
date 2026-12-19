@@ -102,23 +102,14 @@ func (cmd *LintCommand) Run(_ context.Context, c *console.Console) error {
 		return err
 	}
 
-	args := c.Args
-	var results []yaml.LintResult
-	if len(args) == 1 && args[0] == "-" {
-		in := c.Input
-		if in == nil {
-			in = os.Stdin
-		}
-		res, err := linter.LintReader(in)
-		if err != nil {
-			return err
-		}
-		results = []yaml.LintResult{res}
-	} else {
-		results, err = linter.LintPaths(args...)
-		if err != nil {
-			return err
-		}
+	// Files, directories, or "-" for standard input; no argument is PHP's RuntimeException.
+	stdin := c.Input
+	if stdin == nil {
+		stdin = os.Stdin
+	}
+	results, err := linter.LintArguments(c.Args, stdin)
+	if err != nil {
+		return err
 	}
 
 	baseDir, _ := os.Getwd()

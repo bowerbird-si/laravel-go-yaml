@@ -2,10 +2,13 @@ package yaml_test
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	yaml "github.com/bowerbird-si/laravel-go-yaml"
 )
@@ -143,5 +146,235 @@ func TestSecurityParseFileRejectsDirectoryAndNulByte(t *testing.T) {
 	}
 	if _, err := yaml.ParseFile(dir + "\x00/a.yaml"); !errors.Is(err, yaml.ErrParse) {
 		t.Fatalf("expected ErrParse for NUL byte in filename, got %v", err)
+	}
+}
+
+// nestedBlockList is a block-style list nested `levels` deep, whose innermost item is `inner`.
+func nestedBlockList(levels int, inner string) string {
+	var b strings.Builder
+	for line := 0; line < levels-1; line++ {
+		b.WriteString(strings.Repeat(" ", line*2))
+		b.WriteString("-\n")
+	}
+	b.WriteString(strings.Repeat(" ", (levels-1)*2))
+	b.WriteString("- " + inner + "\n")
+	return b.String()
+}
+
+// nestedItemsSchema is a schema whose `items` nest `levels` deep and end in `leaf`.
+func nestedItemsSchema(levels int, leaf string) string {
+	return strings.Repeat(`{"type":"array","items":`, levels) + leaf + strings.Repeat("}", levels)
+}
+
+// writeSchema writes a schema file and returns its path.
+func writeSchema(t *testing.T, dir, name, content string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestSecuritySchemaValidatorFailsClosedPastItsLimits(t *testing.T) {
+	dir := t.TempDir()
+	validator := yaml.NewLocalSchemaValidator()
+	parser, err := yaml.NewParser()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Deeper than the former cut-off at 64: the violation is reported.
+	schema := writeSchema(t, dir, "items.json", nestedItemsSchema(70, `{"type":"integer","minimum":5}`))
+	document := nestedBlockList(70, "1")
+	data, err := parser.Parse(document, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	violations, err := validator.Validate(data, schema, document)
+	if err != nil {
+		t.Fatalf("70 levels: %v", err)
+	}
+	if len(violations) != 1 || !strings.HasSuffix(violations[0].Message, "Number must be greater than or equal to 5") || violations[0].Line != 70 {
+		t.Fatalf("70 levels: %+v", violations)
+	}
+
+	scalar, err := parser.Parse("a: 1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refChain := func(hops int) string {
+		var b strings.Builder
+		b.WriteString(`{"$defs": {"n0": {"type": "integer"}`)
+		for index := 1; index <= hops; index++ {
+			fmt.Fprintf(&b, ", %q: {\"$ref\": \"#/$defs/n%d\"}", "n"+strconv.Itoa(index), index-1)
+		}
+		fmt.Fprintf(&b, `}, "$ref": "#/$defs/n%d"}`, hops)
+		return b.String()
+	}
+
+	// A `$ref` chain is followed when it is long...
+	schema = writeSchema(t, dir, "chain-100.json", refChain(100))
+	if violations, err = validator.Validate(scalar, schema, ""); err != nil || len(violations) != 1 {
+		t.Fatalf("a chain of 100: %d violations, %v", len(violations), err)
+	}
+
+	// ...and one past the depth limit makes the document invalid instead of valid.
+	schema = writeSchema(t, dir, "chain-600.json", refChain(600))
+	_, err = validator.Validate(scalar, schema, "")
+	if err == nil || !strings.Contains(err.Error(), "Maximum schema validation depth of 128 exceeded.") || !errors.Is(err, yaml.ErrRuntime) {
+		t.Fatalf("a chain of 600: %v", err)
+	}
+
+	// A schema that doubles its checks at each level stops at the budget.
+	var doubling strings.Builder
+	doubling.WriteString(`{"$defs": {"n0": {"type": "string"}`)
+	for index := 1; index <= 24; index++ {
+		fmt.Fprintf(&doubling, ", %q: {\"anyOf\": [{\"$ref\": \"#/$defs/n%d\"}, {\"$ref\": \"#/$defs/n%d\"}]}", "n"+strconv.Itoa(index), index-1, index-1)
+	}
+	doubling.WriteString(`}, "$ref": "#/$defs/n24"}`)
+	schema = writeSchema(t, dir, "doubling.json", doubling.String())
+	start := time.Now()
+	_, err = validator.Validate(scalar, schema, "")
+	if err == nil || !strings.Contains(err.Error(), "Maximum number of schema checks (1000000) exceeded.") {
+		t.Fatalf("a schema that doubles its checks: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 30*time.Second {
+		t.Fatalf("the budget took %s to spend", elapsed)
+	}
+
+	// At most 100 violations are reported, as in PHP.
+	schema = writeSchema(t, dir, "list.json", `{"type":"array","items":{"type":"integer"}}`)
+	document = strings.Repeat("- text\n", 500)
+	data, err = parser.Parse(document, yaml.ParseObjectForMap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	violations, err = validator.Validate(data, schema, document)
+	if err != nil || len(violations) != 100 || violations[0].Line != 1 || violations[99].Line != 100 {
+		t.Fatalf("%d violations, %v", len(violations), err)
+	}
+}
+
+func TestSecuritySchemaValidatorReadsEachReferencedDocumentOnce(t *testing.T) {
+	dir := t.TempDir()
+	// 3 MiB of definitions next to the rule every list item is checked against.
+	var definitions strings.Builder
+	definitions.WriteString(`{"padding": [`)
+	for index := 0; index < 40_000; index++ {
+		if index > 0 {
+			definitions.WriteByte(',')
+		}
+		fmt.Fprintf(&definitions, "\"padding-value-%d-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", index)
+	}
+	definitions.WriteString(`], "rule": {"type": "integer"}}`)
+	writeSchema(t, dir, "defs.json", definitions.String())
+	schema := writeSchema(t, dir, "main.json", `{"type":"object","properties":{"items":{"type":"array","items":{"$ref":"defs.json#/rule"}}}}`)
+	document := "items:\n" + strings.Repeat("  - 1\n", 5_000)
+	parser, err := yaml.NewParser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := parser.Parse(document, yaml.ParseObjectForMap)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	violations, err := yaml.NewLocalSchemaValidator().Validate(data, schema, document)
+	if err != nil || len(violations) != 0 {
+		t.Fatalf("%d violations, %v", len(violations), err)
+	}
+	// Parsing the definitions again for every item took minutes.
+	if elapsed := time.Since(start); elapsed > 30*time.Second {
+		t.Fatalf("the validation took %s", elapsed)
+	}
+}
+
+func TestSecurityLinterReadsNoMoreThanItsInputLimit(t *testing.T) {
+	dir := t.TempDir()
+	writeFile := func(name string, content []byte) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile("big.yaml", []byte("a: "+strings.Repeat("x", 200)))
+	writeFile("bytes.yaml", []byte{0xff, 0xfe, '\n'})
+	writeFile("fine.yaml", []byte("ok: true\n"))
+
+	linter, err := yaml.NewLinter(yaml.WithLintParserOptions(yaml.WithMaxInputBytes(64)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err := linter.LintPaths(dir)
+	if err != nil {
+		t.Fatalf("a file that cannot be linted must not end the run: %v", err)
+	}
+	linted := func(name string) yaml.LintResult {
+		t.Helper()
+		for _, result := range results {
+			if strings.HasSuffix(result.File, name) {
+				return result
+			}
+		}
+		t.Fatalf("%s was not linted: %+v", name, results)
+		return yaml.LintResult{}
+	}
+
+	// A file past the limit is reported, not loaded; the run goes on.
+	if result := linted("big.yaml"); result.Valid || result.Message != "YAML input size exceeds maximum allowed limit of 64 bytes." || result.Line != -1 {
+		t.Errorf("big.yaml: %+v", result)
+	}
+	// A file that is not UTF-8 is reported as invalid, as in PHP, instead of ending the run.
+	if result := linted("bytes.yaml"); result.Valid || result.Message != "The YAML value does not appear to be valid UTF-8." || result.Line != -1 {
+		t.Errorf("bytes.yaml: %+v", result)
+	}
+	if result := linted("fine.yaml"); !result.Valid {
+		t.Errorf("fine.yaml: %+v", result)
+	}
+
+	// A stream stops at the limit too.
+	result, err := linter.LintReader(strings.NewReader(strings.Repeat("y", 65)))
+	if err != nil || result.Valid || result.Message != "YAML input size exceeds maximum allowed limit of 64 bytes." {
+		t.Fatalf("a stream past the limit: %+v, %v", result, err)
+	}
+	if result, err = linter.LintReader(strings.NewReader("ok: true\n")); err != nil || !result.Valid {
+		t.Fatalf("a stream within the limit: %+v, %v", result, err)
+	}
+}
+
+func TestSecurityLintArgumentsMatchTheCommand(t *testing.T) {
+	linter, err := yaml.NewLinter(yaml.WithLintCheckSchema(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// No file to lint is PHP's RuntimeException.
+	_, err = linter.LintArguments(nil, nil)
+	if err == nil || err.Error() != "Please provide a filename or pipe file content to STDIN." || !errors.Is(err, yaml.ErrRuntime) {
+		t.Fatalf("no argument: %v", err)
+	}
+
+	// A path that does not exist.
+	_, err = linter.LintArguments([]string{"missing.yaml"}, nil)
+	if err == nil || err.Error() != `File or directory "missing.yaml" is not readable.` {
+		t.Fatalf("a missing file: %v", err)
+	}
+
+	// Standard input.
+	results, err := linter.LintArguments([]string{"-"}, strings.NewReader("a: 1\na: 2\n"))
+	if err != nil || len(results) != 1 || results[0].Valid || results[0].File != "" || results[0].Line != 2 {
+		t.Fatalf("standard input: %+v, %v", results, err)
+	}
+
+	// A format PHP's command rejects, and a schema with schema checking turned off.
+	_, err = yaml.ParseLintFormat("xml")
+	if err == nil || err.Error() != `Supported formats are "txt", "json", "github", "gitlab".` || !errors.Is(err, yaml.ErrInvalidArgument) {
+		t.Fatalf("an unknown format: %v", err)
+	}
+	_, err = yaml.NewLinter(yaml.WithLintSchema("schema.json"), yaml.WithLintCheckSchema(false))
+	if err == nil || err.Error() != `The "--schema" option cannot be used with "--no-check-schema".` || !errors.Is(err, yaml.ErrInvalidArgument) {
+		t.Fatalf("a schema with schema checking turned off: %v", err)
 	}
 }

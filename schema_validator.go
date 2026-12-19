@@ -3,30 +3,52 @@
 package yaml
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"reflect"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
+)
+
+// Limits of one validation. They are the port's own: PHP's validator has none, so a schema that
+// nests or multiplies its checks without end would take memory and time without end. Past a limit
+// the file is reported as invalid, never as valid.
+const (
+	// maxSchemaDepth is how deep schema checks may nest. A schema file cannot nest deeper than
+	// 127 levels, so a longer chain only comes from `$ref` hops and stacked `anyOf`, `oneOf`,
+	// `allOf` and `not`.
+	maxSchemaDepth = 128
+	// maxValidationSteps is how many schema checks one document may take.
+	maxValidationSteps = 1_000_000
+	// maxViolations is how many violations one document reports, the most PHP's validator returns.
+	maxViolations = 100
+	// maxLoadedSchemaBytes is the total size of the documents loaded through `$ref`.
+	maxLoadedSchemaBytes = 64 * 1024 * 1024
 )
 
 // LocalSchemaValidator validates parsed YAML documents against local JSON
 // Schema files using only the Go standard library
 // (Symfony\Component\Yaml\Schema\SchemaValidator).
 //
-// Remote http:// and https:// schemas and $ref targets are always rejected.
-// Local schema reads are capped at MaxSchemaBytes (default 4 MiB) and $ref
-// cycles are detected safely.
+// It checks the keywords PHP's validator checks and that need no other package: type, const, enum,
+// minLength, maxLength, minimum, maximum, exclusiveMinimum, exclusiveMaximum, minProperties,
+// maxProperties, required, properties, additionalProperties, minItems, maxItems, uniqueItems,
+// items, anyOf, allOf, oneOf, not and `$ref`. The messages and their order are PHP's.
+//
+// Remote http:// and https:// schemas and $ref targets are rejected. Local schema reads are
+// capped at MaxSchemaBytes (default 4 MiB), `$ref` cycles are detected safely, and a validation
+// that nests, repeats or loads without end fails closed: the file is invalid.
 type LocalSchemaValidator struct {
 	maxSchemaBytes int64
-	maxDepth       int
 }
 
 // SchemaValidatorOption configures a LocalSchemaValidator.
@@ -46,7 +68,6 @@ func WithMaxSchemaBytes(n int64) SchemaValidatorOption {
 func NewLocalSchemaValidator(opts ...SchemaValidatorOption) *LocalSchemaValidator {
 	v := &LocalSchemaValidator{
 		maxSchemaBytes: DefaultMaxSchemaBytes,
-		maxDepth:       64,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -66,396 +87,383 @@ func (v *LocalSchemaValidator) IsSupported() bool {
 // or local file:// URI, optionally with a JSON Pointer fragment), returning
 // all validation errors with best-effort YAML line numbers when content is
 // non-empty (SchemaValidatorInterface::validate).
+//
+// The error it returns is the RuntimeException PHP's validator throws, in its
+// words: a remote schema, a schema that is missing or not JSON, a `$ref` that
+// cannot be followed, or a validation that passed one of the limits above. It
+// wraps ErrRuntime.
 func (v *LocalSchemaValidator) Validate(data any, schema string, content string) ([]SchemaError, error) {
 	if strings.HasPrefix(schema, "http://") || strings.HasPrefix(schema, "https://") {
-		return nil, fmt.Errorf(`%w: cannot validate against remote schema "%s": only local schema files are supported`, ErrRuntime, schema)
-	}
-	if strings.ContainsRune(schema, '\x00') {
-		return nil, fmt.Errorf(`%w: unable to validate against schema "%s": invalid path`, ErrRuntime, schema)
+		return nil, remoteSchema(schema)
 	}
 
-	normalized := NormalizeForJSON(data)
-	encoded, err := json.Marshal(normalized)
+	// PHP's validator names a local file without a fragment by the "file:" URI of its real path in
+	// every error, as the validator it delegates to resolves references against that URI.
+	named := schemaDisplayName(schema)
+
+	jsonData, err := toJSONValue(data, schema)
 	if err != nil {
-		return nil, fmt.Errorf(`%w: Unable to convert the content to JSON before validating it against schema "%s": %v`, ErrRuntime, schema, err)
+		return nil, err
 	}
-	var jsonData any
-	if err := json.Unmarshal(encoded, &jsonData); err != nil {
-		return nil, fmt.Errorf(`%w: Unable to convert the content to JSON before validating it against schema "%s": %v`, ErrRuntime, schema, err)
-	}
-
-	docPath, fragment, err := resolveLocalSchemaLocation(schema, "")
+	schemaPath, fragment, err := resolveSchemaEntryPoint(schema, named)
 	if err != nil {
-		return nil, fmt.Errorf(`%w: Unable to validate against schema "%s": %v`, ErrRuntime, schema, err)
+		return nil, err
 	}
-
-	cache := make(map[string]any)
-	rootDoc, err := v.loadSchemaDoc(docPath, cache)
+	rootDoc, err := v.readSchemaDocument(schemaPath, named)
 	if err != nil {
-		return nil, fmt.Errorf(`%w: Unable to validate against schema "%s": %v`, ErrRuntime, schema, err)
+		return nil, err
 	}
-
 	targetSchema := rootDoc
 	if fragment != "" {
-		resolved, err := resolveJSONPointer(rootDoc, fragment)
-		if err != nil {
-			return nil, fmt.Errorf(`%w: Unable to validate against schema "%s": %v`, ErrRuntime, schema, err)
+		target, ok := resolveJSONPointer(rootDoc, decodePointer(fragment))
+		if !ok {
+			return nil, invalidSchema(schema, "Schema not found: "+schema)
 		}
-		targetSchema = resolved
+		targetSchema = target
 	}
 
-	ctx := &schemaEvalCtx{
+	val := &validation{
 		validator: v,
-		cache:     cache,
-		activeRef: make(map[string]bool),
-		errs:      make([]pointerErr, 0),
+		state: &refChain{
+			displaySchema: named,
+			active:        make(map[string]bool),
+			documents:     make(map[string]any),
+		},
 	}
-	if err := ctx.validateNode(jsonData, targetSchema, rootDoc, docPath, "", 0); err != nil {
-		return nil, fmt.Errorf(`%w: Unable to validate against schema "%s": %v`, ErrRuntime, schema, err)
-	}
-
-	if len(ctx.errs) == 0 {
-		return nil, nil
+	if err := val.node(jsonData, targetSchema, rootDoc, schemaPath, "", 0); err != nil {
+		return nil, err
 	}
 
-	out := make([]SchemaError, len(ctx.errs))
-	for i, pe := range ctx.errs {
-		prop := strings.Trim(pe.pointer, "/")
-		msg := pe.message
-		if prop != "" {
-			msg = strings.ReplaceAll(prop, "/", ".") + ": " + msg
-		}
-		line := 0
-		if content != "" {
-			line = LocateLine(content, pe.pointer)
-		}
-		out[i] = SchemaError{Message: msg, Line: line}
+	// The document's lines are split once: locating a violation must not copy the content again.
+	var lines []string
+	if content != "" {
+		lines = splitLines(content)
 	}
+	out := make([]SchemaError, len(val.errors))
+	for i, failure := range val.errors {
+		property := strings.Trim(failure.pointer, "/")
+		message := failure.message
+		if property != "" {
+			message = strings.ReplaceAll(property, "/", ".") + ": " + message
+		}
+		out[i] = SchemaError{Message: message, Line: locateLineIn(lines, failure.pointer)}
+	}
+	// PHP reports violations in the order its validator finds them, not by line.
 	return out, nil
 }
 
-type pointerErr struct {
+// A validation failure: PHP's RuntimeException from the validator, in its words.
+type validationFailure struct {
+	message string
+}
+
+func (e *validationFailure) Error() string { return e.message }
+
+// Unwrap makes the failure answer to errors.Is(err, ErrRuntime).
+func (e *validationFailure) Unwrap() error { return ErrRuntime }
+
+func quoted(s string) string { return `"` + s + `"` }
+
+func remoteSchema(schema string) error {
+	return &validationFailure{"Cannot validate against remote schema " + quoted(schema) + ": only local schema files are supported."}
+}
+
+func invalidSchema(schema, detail string) error {
+	return &validationFailure{"Unable to validate against schema " + quoted(schema) + ": " + detail}
+}
+
+func unresolvedReference(schema, reference string) error {
+	return &validationFailure{"Unable to validate against schema " + quoted(schema) + ": Unresolved reference: " + reference}
+}
+
+// The error for a schema that cannot be loaded, in PHP's validator's words.
+func schemaNotFound(named string) error {
+	if strings.Contains(named, "#") {
+		return invalidSchema(named, "Schema not found: "+named)
+	}
+	return invalidSchema(named, "Schema not found: "+named+"#")
+}
+
+// schemaDisplayName is the name a schema is reported under in errors.
+//
+// PHP's SchemaValidator::validate() hands a local schema without a fragment to its validator as
+// FileUri::fromPath(realpath($schema)); any other schema keeps the name the caller gave it.
+func schemaDisplayName(schema string) string {
+	if strings.HasPrefix(schema, "file:") || strings.ContainsAny(schema, "\x00#") {
+		return schema
+	}
+	if path, err := canonicalPath(schema); err == nil {
+		return FileUriFromPath(path)
+	}
+	return schema
+}
+
+// resolveSchemaEntryPoint returns the real path of the schema file and the fragment of its JSON Pointer.
+func resolveSchemaEntryPoint(schema, named string) (string, string, error) {
+	if strings.ContainsRune(schema, '\x00') {
+		return "", "", invalidSchema(schema, "Schema path contains a NUL byte.")
+	}
+
+	base, fragment := schema, ""
+	if idx := strings.IndexByte(schema, '#'); idx >= 0 && strings.HasPrefix(schema, "file:") {
+		base, fragment = schema[:idx], schema[idx+1:]
+	}
+
+	localPath := base
+	if strings.HasPrefix(base, "file:") {
+		path, ok := FileUriToPath(base)
+		if !ok {
+			return "", "", unresolvedReference(schema, schema)
+		}
+		localPath = path
+	}
+	canonical, err := canonicalPath(localPath)
+	if err != nil {
+		return "", "", schemaNotFound(named)
+	}
+	return canonical, fragment, nil
+}
+
+// canonicalPath is PHP's realpath(): the absolute path with every symbolic link resolved, and an
+// error for a path that does not exist.
+func canonicalPath(path string) (string, error) {
+	if !filepath.IsAbs(path) {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return "", err
+		}
+		path = abs
+	}
+	return filepath.EvalSymlinks(path)
+}
+
+// readSchemaDocument loads a local schema document. PHP's validator reports a schema that is
+// missing, that is not a file and that is not JSON the same way: as not found.
+func (v *LocalSchemaValidator) readSchemaDocument(path, named string) (any, error) {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, schemaNotFound(named)
+	}
+	if info.Size() > v.maxSchemaBytes {
+		return nil, invalidSchema(named, fmt.Sprintf("Schema exceeds maximum size of %d bytes.", v.maxSchemaBytes))
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, schemaNotFound(named)
+	}
+	defer file.Close()
+	text, err := io.ReadAll(io.LimitReader(file, v.maxSchemaBytes+1))
+	if err != nil || int64(len(text)) > v.maxSchemaBytes || !utf8.Valid(text) {
+		return nil, schemaNotFound(named)
+	}
+	document, err := parseSchemaJSON(string(text))
+	if err != nil {
+		return nil, schemaNotFound(named)
+	}
+	return document, nil
+}
+
+// The state carried through the validation of one document: the `$ref` targets being followed, the
+// reference documents loaded so far, and the work done.
+type refChain struct {
+	// displaySchema is the schema as errors name it.
+	displaySchema string
+	// active holds the `$ref` targets being followed, each as "base file::reference"; one that is
+	// already listed closes a cycle.
+	active map[string]bool
+	// documents holds the documents loaded through `$ref`, by real path, so each file is read and
+	// parsed once.
+	documents map[string]any
+	// loadedBytes is the total size of the documents.
+	loadedBytes int64
+	// steps is the number of schema checks made so far.
+	steps int
+}
+
+// tick charges one schema check, and fails closed when a schema has multiplied its checks past the
+// budget.
+func (c *refChain) tick() error {
+	c.steps++
+	if c.steps > maxValidationSteps {
+		return invalidSchema(c.displaySchema, fmt.Sprintf("Maximum number of schema checks (%d) exceeded.", maxValidationSteps))
+	}
+	return nil
+}
+
+// document returns the document a `$ref` points to, loading it the first time it is needed.
+func (c *refChain) document(v *LocalSchemaValidator, path string) (any, error) {
+	if document, ok := c.documents[path]; ok {
+		return document, nil
+	}
+	var size int64
+	if info, err := os.Stat(path); err == nil {
+		size = info.Size()
+	}
+	if c.loadedBytes+size > maxLoadedSchemaBytes {
+		return nil, invalidSchema(c.displaySchema, fmt.Sprintf("The schema documents loaded through \"$ref\" exceed %d bytes in total.", maxLoadedSchemaBytes))
+	}
+	document, err := v.readSchemaDocument(path, c.displaySchema)
+	if err != nil {
+		return nil, err
+	}
+	c.loadedBytes += size
+	c.documents[path] = document
+	return document, nil
+}
+
+// pointerMessage is a violation at a JSON Pointer, before the pointer is formatted into the message.
+type pointerMessage struct {
 	pointer string
 	message string
 }
 
-type schemaEvalCtx struct {
+// One document's validation: the validator, the shared `$ref` state, and the violations found on
+// the branch being checked.
+type validation struct {
 	validator *LocalSchemaValidator
-	cache     map[string]any
-	activeRef map[string]bool
-	errs      []pointerErr
+	state     *refChain
+	errors    []pointerMessage
 }
 
-func (v *LocalSchemaValidator) loadSchemaDoc(filePath string, cache map[string]any) (any, error) {
-	if doc, ok := cache[filePath]; ok {
-		return doc, nil
-	}
-	info, err := os.Stat(filePath)
-	if err != nil || !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("schema file not found: %s", filePath)
-	}
-	f, err := os.Open(filePath)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	raw, err := io.ReadAll(io.LimitReader(f, v.maxSchemaBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(raw)) > v.maxSchemaBytes {
-		return nil, fmt.Errorf("schema file exceeds maximum size of %d bytes", v.maxSchemaBytes)
-	}
-	var doc any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil, fmt.Errorf("invalid JSON schema: %w", err)
-	}
-	cache[filePath] = doc
-	return doc, nil
+func (val *validation) add(pointer, message string) {
+	val.errors = append(val.errors, pointerMessage{pointer: pointer, message: message})
 }
 
-func resolveLocalSchemaLocation(ref string, baseFile string) (string, string, error) {
-	if strings.ContainsRune(ref, '\x00') {
-		return "", "", fmt.Errorf("schema path contains NUL byte")
+// node checks data against one schema (Symfony\Component\Yaml\Schema\SchemaValidator::validate()).
+//
+// The keyword order is the order in which PHP's validator, opis/json-schema, reports violations.
+func (val *validation) node(data, schema, rootDoc any, baseFile, pointer string, depth int) error {
+	state := val.state
+	if err := state.tick(); err != nil {
+		return err
 	}
-	if strings.HasPrefix(ref, "http://") || strings.HasPrefix(ref, "https://") {
-		return "", "", fmt.Errorf("remote schema references are not supported")
+	if depth > maxSchemaDepth {
+		return invalidSchema(state.displaySchema, fmt.Sprintf("Maximum schema validation depth of %d exceeded.", maxSchemaDepth))
 	}
-
-	fragment := ""
-	loc := ref
-	if idx := strings.IndexByte(ref, '#'); idx >= 0 {
-		loc = ref[:idx]
-		fragment = ref[idx+1:]
-	}
-
-	if loc == "" {
-		if baseFile == "" {
-			return "", "", fmt.Errorf("empty schema path")
-		}
-		return baseFile, fragment, nil
-	}
-
-	var filePath string
-	if strings.HasPrefix(loc, "file:") {
-		p, ok := FileUriToPath(loc)
-		if !ok {
-			return "", "", fmt.Errorf("non-local file URI is not allowed")
-		}
-		filePath = p
-	} else if filepath.IsAbs(loc) {
-		filePath = loc
-	} else if baseFile != "" {
-		filePath = filepath.Join(filepath.Dir(baseFile), loc)
-	} else {
-		filePath = loc
-	}
-
-	abs, err := filepath.Abs(filePath)
-	if err != nil {
-		return "", "", err
-	}
-	return abs, fragment, nil
-}
-
-func resolveJSONPointer(doc any, pointer string) (any, error) {
-	if pointer == "" || pointer == "/" {
-		return doc, nil
-	}
-	if !strings.HasPrefix(pointer, "/") {
-		return nil, fmt.Errorf("invalid JSON pointer %q", pointer)
-	}
-	cur := doc
-	for _, rawSeg := range strings.Split(pointer[1:], "/") {
-		seg, err := rawURLDecode(rawSeg)
-		if err != nil {
-			seg = rawSeg
-		}
-		seg = strings.ReplaceAll(seg, "~1", "/")
-		seg = strings.ReplaceAll(seg, "~0", "~")
-		switch node := cur.(type) {
-		case map[string]any:
-			next, ok := node[seg]
-			if !ok {
-				return nil, fmt.Errorf("pointer segment %q not found", seg)
-			}
-			cur = next
-		case []any:
-			idx, err := strconv.Atoi(seg)
-			if err != nil || idx < 0 || idx >= len(node) {
-				return nil, fmt.Errorf("pointer index %q out of range", seg)
-			}
-			cur = node[idx]
-		default:
-			return nil, fmt.Errorf("cannot traverse pointer segment %q", seg)
-		}
-	}
-	return cur, nil
-}
-
-func (c *schemaEvalCtx) validateNode(data any, schema any, rootDoc any, docPath string, pointer string, depth int) error {
-	if depth > c.validator.maxDepth {
-		return fmt.Errorf("maximum schema validation depth of %d exceeded", c.validator.maxDepth)
-	}
-
-	if b, ok := schema.(bool); ok {
-		if !b {
-			c.errs = append(c.errs, pointerErr{pointer: pointer, message: "Value is not allowed by schema."})
-		}
+	// Enough violations are reported: a linter stops here instead of walking the rest of the document.
+	if len(val.errors) >= maxViolations {
 		return nil
 	}
 
-	sMap, ok := schema.(map[string]any)
+	if allowed, ok := schema.(bool); ok {
+		if !allowed {
+			val.add(pointer, "Data not allowed")
+		}
+		return nil
+	}
+	obj, ok := schema.(*jsonObject)
 	if !ok {
 		return nil
 	}
 
-	if ref, ok := sMap["$ref"].(string); ok {
-		refPath, refFrag, err := resolveLocalSchemaLocation(ref, docPath)
-		if err != nil {
-			return err
-		}
-		refKey := refPath + "#" + refFrag
-		if c.activeRef[refKey] {
+	// A `$ref` replaces the schema it is in: the keywords next to it are not checked.
+	if ref, ok := obj.get("$ref"); ok {
+		if reference, isString := ref.(string); isString {
+			refKey := baseFile + "::" + reference
+			if !state.active[refKey] {
+				state.active[refKey] = true
+				err := val.resolveRef(data, reference, rootDoc, baseFile, pointer, depth+1)
+				delete(state.active, refKey)
+				if err != nil {
+					return err
+				}
+			}
 			return nil
 		}
-		refDoc, err := c.validator.loadSchemaDoc(refPath, c.cache)
-		if err != nil {
-			return err
-		}
-		target := refDoc
-		if refFrag != "" {
-			target, err = resolveJSONPointer(refDoc, refFrag)
-			if err != nil {
-				return err
-			}
-		}
-		c.activeRef[refKey] = true
-		err = c.validateNode(data, target, refDoc, refPath, pointer, depth+1)
-		delete(c.activeRef, refKey)
-		if err != nil {
-			return err
-		}
 	}
 
-	if typeSpec, ok := sMap["type"]; ok {
-		if !matchesJSONType(data, typeSpec) {
-			c.errs = append(c.errs, pointerErr{
-				pointer: pointer,
-				message: fmt.Sprintf("The data (%s) must match the type: %s", jsonTypeName(data), formatTypeSpec(typeSpec)),
-			})
-		}
+	if types, ok := obj.get("type"); ok && !matchesTypeSpec(data, types) {
+		val.add(pointer, fmt.Sprintf("The data (%s) must match the type: %s", jsonTypeName(data), formatTypeSpec(types)))
 	}
 
-	if constVal, hasConst := sMap["const"]; hasConst {
-		if !jsonDeepEqual(data, constVal) {
-			c.errs = append(c.errs, pointerErr{pointer: pointer, message: "The data must match the constant value."})
-		}
+	if expected, ok := obj.get("const"); ok && !jsonEqual(data, expected) {
+		val.add(pointer, "The data must match the const value")
 	}
 
-	if enumVals, ok := sMap["enum"].([]any); ok {
-		matched := false
-		for _, candidate := range enumVals {
-			if jsonDeepEqual(data, candidate) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			c.errs = append(c.errs, pointerErr{pointer: pointer, message: "The data should match one item from enum."})
-		}
+	if allowed, ok := obj.at("enum").([]any); ok && !containsJSONValue(allowed, data) {
+		val.add(pointer, "The data should match one item from enum")
 	}
 
-	// String constraints.
+	// String keywords.
 	if s, ok := data.(string); ok {
-		runeLen := utf8.RuneCountInString(s)
-		if minLen, ok := asFloat(sMap["minLength"]); ok && float64(runeLen) < minLen {
-			c.errs = append(c.errs, pointerErr{pointer: pointer, message: fmt.Sprintf("Minimum string length is %d, found %d.", int(minLen), runeLen)})
+		length := utf8.RuneCountInString(s)
+		if min, ok := unsignedKeyword(obj, "minLength"); ok && uint64(length) < min {
+			val.add(pointer, fmt.Sprintf("Minimum string length is %d, found %d", min, length))
 		}
-		if maxLen, ok := asFloat(sMap["maxLength"]); ok && float64(runeLen) > maxLen {
-			c.errs = append(c.errs, pointerErr{pointer: pointer, message: fmt.Sprintf("Maximum string length is %d, found %d.", int(maxLen), runeLen)})
-		}
-		if pat, ok := sMap["pattern"].(string); ok {
-			re, err := regexp.Compile(pat)
-			if err != nil {
-				return fmt.Errorf("invalid schema pattern %q: %w", pat, err)
-			}
-			if !re.MatchString(s) {
-				c.errs = append(c.errs, pointerErr{pointer: pointer, message: fmt.Sprintf("The string should match pattern: %s", pat)})
-			}
+		if max, ok := unsignedKeyword(obj, "maxLength"); ok && uint64(length) > max {
+			val.add(pointer, fmt.Sprintf("Maximum string length is %d, found %d", max, length))
 		}
 	}
 
-	// Numeric constraints.
-	if num, ok := asFloat(data); ok {
-		if minVal, ok := asFloat(sMap["minimum"]); ok && num < minVal {
-			c.errs = append(c.errs, pointerErr{pointer: pointer, message: fmt.Sprintf("Number must be greater than or equal to %v.", minVal)})
+	// Numeric keywords.
+	if number, ok := asFloat(data); ok {
+		if min, ok := numberKeyword(obj, "minimum"); ok && number < min {
+			val.add(pointer, "Number must be greater than or equal to "+phpNumber(obj.vals["minimum"]))
 		}
-		if maxVal, ok := asFloat(sMap["maximum"]); ok && num > maxVal {
-			c.errs = append(c.errs, pointerErr{pointer: pointer, message: fmt.Sprintf("Number must be less than or equal to %v.", maxVal)})
+		if max, ok := numberKeyword(obj, "maximum"); ok && number > max {
+			val.add(pointer, "Number must be lower than or equal to "+phpNumber(obj.vals["maximum"]))
 		}
-		if exMin, ok := asFloat(sMap["exclusiveMinimum"]); ok && num <= exMin {
-			c.errs = append(c.errs, pointerErr{pointer: pointer, message: fmt.Sprintf("Number must be greater than %v.", exMin)})
+		if min, ok := numberKeyword(obj, "exclusiveMinimum"); ok && number <= min {
+			val.add(pointer, "Number must be greater than "+phpNumber(obj.vals["exclusiveMinimum"]))
 		}
-		if exMax, ok := asFloat(sMap["exclusiveMaximum"]); ok && num >= exMax {
-			c.errs = append(c.errs, pointerErr{pointer: pointer, message: fmt.Sprintf("Number must be less than %v.", exMax)})
-		}
-		if mult, ok := asFloat(sMap["multipleOf"]); ok && mult > 0 {
-			q := num / mult
-			if math.Abs(q-math.Round(q)) > 1e-9 {
-				c.errs = append(c.errs, pointerErr{pointer: pointer, message: fmt.Sprintf("Number must be a multiple of %v.", mult)})
-			}
+		if max, ok := numberKeyword(obj, "exclusiveMaximum"); ok && number >= max {
+			val.add(pointer, "Number must be lower than "+phpNumber(obj.vals["exclusiveMaximum"]))
 		}
 	}
 
-	// Array constraints.
-	if arr, ok := data.([]any); ok {
-		if minItems, ok := asFloat(sMap["minItems"]); ok && float64(len(arr)) < minItems {
-			c.errs = append(c.errs, pointerErr{pointer: pointer, message: fmt.Sprintf("Array should have at least %d items, %d found.", int(minItems), len(arr))})
+	// Object keywords.
+	if object, ok := data.(*jsonObject); ok {
+		if min, ok := unsignedKeyword(obj, "minProperties"); ok && uint64(object.length()) < min {
+			val.add(pointer, fmt.Sprintf("Object must have at least %d properties, %d found", min, object.length()))
 		}
-		if maxItems, ok := asFloat(sMap["maxItems"]); ok && float64(len(arr)) > maxItems {
-			c.errs = append(c.errs, pointerErr{pointer: pointer, message: fmt.Sprintf("Array should have at most %d items, %d found.", int(maxItems), len(arr))})
+		if max, ok := unsignedKeyword(obj, "maxProperties"); ok && uint64(object.length()) > max {
+			val.add(pointer, fmt.Sprintf("Object must have at most %d properties, %d found", max, object.length()))
 		}
-		if uniq, ok := sMap["uniqueItems"].(bool); ok && uniq {
-			for i := 0; i < len(arr); i++ {
-				for j := i + 1; j < len(arr); j++ {
-					if jsonDeepEqual(arr[i], arr[j]) {
-						c.errs = append(c.errs, pointerErr{pointer: pointer, message: "Array items must be unique."})
-						i = len(arr)
-						break
+		if required, ok := obj.at("required").([]any); ok {
+			var missing []string
+			for _, name := range required {
+				if key, isString := name.(string); isString && !object.has(key) {
+					missing = append(missing, key)
+				}
+			}
+			if len(missing) > 0 {
+				val.add(pointer, "The required properties ("+strings.Join(missing, ", ")+") are missing")
+			}
+		}
+
+		// Declared properties in the order the schema lists them, then every other property.
+		properties, _ := obj.at("properties").(*jsonObject)
+		if properties != nil {
+			for _, key := range properties.keys {
+				if value, present := object.get(key); present {
+					if err := val.node(value, properties.vals[key], rootDoc, baseFile, appendPointer(pointer, key), depth+1); err != nil {
+						return err
 					}
 				}
 			}
 		}
-
-		prefixCount := 0
-		if prefix, ok := sMap["prefixItems"].([]any); ok {
-			prefixCount = len(prefix)
-			for i := 0; i < len(arr) && i < len(prefix); i++ {
-				childPtr := joinJSONPointer(pointer, strconv.Itoa(i))
-				if err := c.validateNode(arr[i], prefix[i], rootDoc, docPath, childPtr, depth+1); err != nil {
-					return err
-				}
+		type extraProperty struct {
+			key   string
+			value any
+		}
+		var extra []extraProperty
+		for _, key := range object.keys {
+			if properties == nil || !properties.has(key) {
+				extra = append(extra, extraProperty{key: key, value: object.vals[key]})
 			}
 		}
-		if itemsSchema, hasItems := sMap["items"]; hasItems {
-			for i := prefixCount; i < len(arr); i++ {
-				childPtr := joinJSONPointer(pointer, strconv.Itoa(i))
-				if err := c.validateNode(arr[i], itemsSchema, rootDoc, docPath, childPtr, depth+1); err != nil {
-					return err
+		if len(extra) > 0 {
+			additional, _ := obj.get("additionalProperties")
+			switch {
+			case additional == false:
+				names := make([]string, len(extra))
+				for i, property := range extra {
+					names[i] = property.key
 				}
-			}
-		}
-	}
-
-	// Object constraints.
-	if obj, ok := data.(map[string]any); ok {
-		if minProps, ok := asFloat(sMap["minProperties"]); ok && float64(len(obj)) < minProps {
-			c.errs = append(c.errs, pointerErr{pointer: pointer, message: fmt.Sprintf("Object should have at least %d properties, %d found.", int(minProps), len(obj))})
-		}
-		if maxProps, ok := asFloat(sMap["maxProperties"]); ok && float64(len(obj)) > maxProps {
-			c.errs = append(c.errs, pointerErr{pointer: pointer, message: fmt.Sprintf("Object should have at most %d properties, %d found.", int(maxProps), len(obj))})
-		}
-		if reqList, ok := sMap["required"].([]any); ok {
-			for _, req := range reqList {
-				if reqKey, ok := req.(string); ok {
-					if _, exists := obj[reqKey]; !exists {
-						c.errs = append(c.errs, pointerErr{
-							pointer: pointer,
-							message: fmt.Sprintf("The required properties (%s) are missing", reqKey),
-						})
-					}
-				}
-			}
-		}
-
-		props, _ := sMap["properties"].(map[string]any)
-		addl, hasAddl := sMap["additionalProperties"]
-
-		keys := make([]string, 0, len(obj))
-		for k := range obj {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-
-		for _, k := range keys {
-			val := obj[k]
-			childPtr := joinJSONPointer(pointer, k)
-			if propSchema, exists := props[k]; exists {
-				if err := c.validateNode(val, propSchema, rootDoc, docPath, childPtr, depth+1); err != nil {
-					return err
-				}
-			} else if hasAddl {
-				if allow, ok := addl.(bool); ok {
-					if !allow {
-						c.errs = append(c.errs, pointerErr{
-							pointer: childPtr,
-							message: fmt.Sprintf("Additional object properties are not allowed: %s", k),
-						})
-					}
-				} else {
-					if err := c.validateNode(val, addl, rootDoc, docPath, childPtr, depth+1); err != nil {
+				val.add(pointer, "Additional object properties are not allowed: "+strings.Join(names, ", "))
+			case additional != nil && additional != true:
+				for _, property := range extra {
+					if err := val.node(property.value, additional, rootDoc, baseFile, appendPointer(pointer, property.key), depth+1); err != nil {
 						return err
 					}
 				}
@@ -463,176 +471,687 @@ func (c *schemaEvalCtx) validateNode(data any, schema any, rootDoc any, docPath 
 		}
 	}
 
-	// Combinators: allOf, anyOf, oneOf, not, if/then/else.
-	if allOf, ok := sMap["allOf"].([]any); ok {
-		for _, sub := range allOf {
-			if err := c.validateNode(data, sub, rootDoc, docPath, pointer, depth+1); err != nil {
-				return err
+	// Array keywords.
+	if array, ok := data.([]any); ok {
+		if min, ok := unsignedKeyword(obj, "minItems"); ok && uint64(len(array)) < min {
+			val.add(pointer, fmt.Sprintf("Array should have at least %d items, %d found", min, len(array)))
+		}
+		if max, ok := unsignedKeyword(obj, "maxItems"); ok && uint64(len(array)) > max {
+			val.add(pointer, fmt.Sprintf("Array should have at most %d items, %d found", max, len(array)))
+		}
+		if unique, ok := obj.at("uniqueItems").(bool); ok && unique {
+			for i, item := range array {
+				if containsJSONValue(array[i+1:], item) {
+					val.add(pointer, "Array must have unique items")
+					break
+				}
+			}
+		}
+		if items, ok := obj.get("items"); ok {
+			for index, item := range array {
+				if err := val.node(item, items, rootDoc, baseFile, appendPointer(pointer, strconv.Itoa(index)), depth+1); err != nil {
+					return err
+				}
 			}
 		}
 	}
-	if anyOf, ok := sMap["anyOf"].([]any); ok {
+
+	// Combinators. As in PHP's validator, a failed `anyOf`, `allOf` or `oneOf` is reported through
+	// the violations of its branches; only a `oneOf` that matches more than once has its own message.
+	if branches, ok := obj.at("anyOf").([]any); ok {
 		matched := false
-		for _, sub := range anyOf {
-			subCtx := &schemaEvalCtx{validator: c.validator, cache: c.cache, activeRef: copyRefSet(c.activeRef)}
-			if err := subCtx.validateNode(data, sub, rootDoc, docPath, pointer, depth+1); err != nil {
+		var branchErrors []pointerMessage
+		for _, branch := range branches {
+			attempt := val.branch()
+			if err := attempt.node(data, branch, rootDoc, baseFile, pointer, depth+1); err != nil {
 				return err
 			}
-			if len(subCtx.errs) == 0 {
+			if len(attempt.errors) == 0 {
 				matched = true
 				break
 			}
+			branchErrors = append(branchErrors, attempt.errors...)
 		}
 		if !matched {
-			c.errs = append(c.errs, pointerErr{pointer: pointer, message: "The data should match at least one schema in anyOf."})
+			val.errors = append(val.errors, branchErrors...)
 		}
 	}
-	if oneOf, ok := sMap["oneOf"].([]any); ok {
-		matches := 0
-		for _, sub := range oneOf {
-			subCtx := &schemaEvalCtx{validator: c.validator, cache: c.cache, activeRef: copyRefSet(c.activeRef)}
-			if err := subCtx.validateNode(data, sub, rootDoc, docPath, pointer, depth+1); err != nil {
+	if branches, ok := obj.at("allOf").([]any); ok {
+		for _, branch := range branches {
+			if err := val.node(data, branch, rootDoc, baseFile, pointer, depth+1); err != nil {
 				return err
 			}
-			if len(subCtx.errs) == 0 {
+		}
+	}
+	if branches, ok := obj.at("oneOf").([]any); ok {
+		matches := 0
+		var branchErrors []pointerMessage
+		for _, branch := range branches {
+			attempt := val.branch()
+			if err := attempt.node(data, branch, rootDoc, baseFile, pointer, depth+1); err != nil {
+				return err
+			}
+			if len(attempt.errors) == 0 {
 				matches++
+				if matches > 1 {
+					break
+				}
+			} else {
+				branchErrors = append(branchErrors, attempt.errors...)
 			}
 		}
-		if matches != 1 {
-			c.errs = append(c.errs, pointerErr{pointer: pointer, message: "The data should match exactly one schema in oneOf."})
+		switch {
+		case matches > 1:
+			val.add(pointer, "The data should match exactly one schema")
+		case matches == 0:
+			val.errors = append(val.errors, branchErrors...)
 		}
 	}
-	if notSchema, hasNot := sMap["not"]; hasNot {
-		subCtx := &schemaEvalCtx{validator: c.validator, cache: c.cache, activeRef: copyRefSet(c.activeRef)}
-		if err := subCtx.validateNode(data, notSchema, rootDoc, docPath, pointer, depth+1); err != nil {
+	if not := obj.at("not"); not != nil {
+		attempt := val.branch()
+		if err := attempt.node(data, not, rootDoc, baseFile, pointer, depth+1); err != nil {
 			return err
 		}
-		if len(subCtx.errs) == 0 {
-			c.errs = append(c.errs, pointerErr{pointer: pointer, message: "The data should not match the schema in not."})
-		}
-	}
-	if ifSchema, hasIf := sMap["if"]; hasIf {
-		subCtx := &schemaEvalCtx{validator: c.validator, cache: c.cache, activeRef: copyRefSet(c.activeRef)}
-		if err := subCtx.validateNode(data, ifSchema, rootDoc, docPath, pointer, depth+1); err != nil {
-			return err
-		}
-		if len(subCtx.errs) == 0 {
-			if thenSchema, hasThen := sMap["then"]; hasThen {
-				if err := c.validateNode(data, thenSchema, rootDoc, docPath, pointer, depth+1); err != nil {
-					return err
-				}
-			}
-		} else {
-			if elseSchema, hasElse := sMap["else"]; hasElse {
-				if err := c.validateNode(data, elseSchema, rootDoc, docPath, pointer, depth+1); err != nil {
-					return err
-				}
-			}
+		if len(attempt.errors) == 0 {
+			val.add(pointer, "The data is never valid")
 		}
 	}
 
 	return nil
 }
 
-func copyRefSet(in map[string]bool) map[string]bool {
-	out := make(map[string]bool, len(in))
-	for k, v := range in {
-		out[k] = v
+// branch returns a validation that collects the violations of one branch on its own.
+func (val *validation) branch() *validation {
+	return &validation{validator: val.validator, state: val.state}
+}
+
+// resolveRef checks data against the schema a `$ref` points to.
+func (val *validation) resolveRef(data any, reference string, rootDoc any, baseFile, pointer string, depth int) error {
+	state := val.state
+	if strings.HasPrefix(reference, "#") {
+		fragment := reference[1:]
+		target, ok := resolveJSONPointer(rootDoc, decodePointer(fragment))
+		if !ok {
+			return unresolvedReference(state.displaySchema, uriPointer(fragment))
+		}
+		return val.node(data, target, rootDoc, baseFile, pointer, depth)
 	}
-	return out
+
+	// In PHP's validator a reference is a URI, and one that names a whole document ends in "#".
+	if strings.HasPrefix(reference, "http://") || strings.HasPrefix(reference, "https://") {
+		return unresolvedReference(state.displaySchema, reference+"#")
+	}
+
+	filePart, fragment := reference, ""
+	if idx := strings.IndexByte(reference, '#'); idx >= 0 {
+		filePart, fragment = reference[:idx], reference[idx+1:]
+	}
+
+	var targetPath string
+	switch {
+	case strings.HasPrefix(filePart, "file:"):
+		decoded, ok := FileUriToPath(filePart)
+		if !ok || strings.HasPrefix(decoded, "/file:") || strings.ContainsRune(decoded, '\x00') {
+			return unresolvedReference(state.displaySchema, reference+"#")
+		}
+		targetPath = decoded
+	case strings.Contains(filePart, "://"):
+		return unresolvedReference(state.displaySchema, reference+"#")
+	default:
+		decoded := percentDecode(filePart)
+		if strings.ContainsRune(decoded, '\x00') {
+			return unresolvedReference(state.displaySchema, reference+"#")
+		}
+		targetPath = filepath.Join(filepath.Dir(baseFile), decoded)
+	}
+
+	canonicalReference := FileUriFromPath(targetPath) + "#" + fragment
+	canonical, err := canonicalPath(targetPath)
+	if err != nil {
+		return unresolvedReference(state.displaySchema, canonicalReference)
+	}
+	refDoc, err := state.document(val.validator, canonical)
+	if err != nil {
+		return err
+	}
+	target := refDoc
+	if fragment != "" {
+		resolved, ok := resolveJSONPointer(refDoc, decodePointer(fragment))
+		if !ok {
+			return unresolvedReference(state.displaySchema, canonicalReference)
+		}
+		target = resolved
+	}
+
+	return val.node(data, target, refDoc, canonical, pointer, depth)
 }
 
-func joinJSONPointer(base, seg string) string {
-	esc := strings.ReplaceAll(seg, "~", "~0")
-	esc = strings.ReplaceAll(esc, "/", "~1")
-	return base + "/" + esc
+// decodePointer is the percent-decoding of a URI fragment that holds a JSON Pointer.
+func decodePointer(fragment string) string {
+	if strings.ContainsRune(fragment, '\x00') {
+		return "\x00"
+	}
+	return percentDecode(fragment)
 }
 
-func matchesJSONType(data any, spec any) bool {
-	switch t := spec.(type) {
+// uriPointer is a fragment's JSON Pointer the way PHP's validator prints it: every segment
+// percent-encoded.
+func uriPointer(fragment string) string {
+	segments := strings.Split(fragment, "/")
+	for i, segment := range segments {
+		segments[i] = percentEncodeSegment(segment)
+	}
+	return strings.Join(segments, "/")
+}
+
+// resolveJSONPointer returns the value a JSON Pointer names in doc.
+func resolveJSONPointer(doc any, pointer string) (any, bool) {
+	if pointer == "" || pointer == "/" {
+		return doc, true
+	}
+	current := doc
+	for _, raw := range strings.Split(strings.TrimLeft(pointer, "/"), "/") {
+		segment := strings.ReplaceAll(strings.ReplaceAll(raw, "~1", "/"), "~0", "~")
+		switch node := current.(type) {
+		case *jsonObject:
+			value, ok := node.get(segment)
+			if !ok {
+				return nil, false
+			}
+			current = value
+		case []any:
+			index, err := strconv.ParseUint(segment, 10, 64)
+			if err != nil || index >= uint64(len(node)) {
+				return nil, false
+			}
+			current = node[index]
+		default:
+			return nil, false
+		}
+	}
+	return current, true
+}
+
+func appendPointer(parent, segment string) string {
+	return parent + "/" + strings.ReplaceAll(strings.ReplaceAll(segment, "~", "~0"), "/", "~1")
+}
+
+// jsonObject is a JSON object that keeps the order of its keys: violations name properties in
+// the order the document and the schema list them.
+type jsonObject struct {
+	keys []string
+	vals map[string]any
+}
+
+func newJSONObject() *jsonObject {
+	return &jsonObject{vals: make(map[string]any)}
+}
+
+func (o *jsonObject) set(key string, value any) {
+	if _, ok := o.vals[key]; !ok {
+		o.keys = append(o.keys, key)
+	}
+	o.vals[key] = value
+}
+
+// at is the value of a key: nil when the key is missing or holds null.
+func (o *jsonObject) at(key string) any { return o.vals[key] }
+
+func (o *jsonObject) get(key string) (any, bool) {
+	value, ok := o.vals[key]
+	return value, ok
+}
+
+func (o *jsonObject) has(key string) bool {
+	_, ok := o.vals[key]
+	return ok
+}
+
+func (o *jsonObject) length() int { return len(o.keys) }
+
+// parseSchemaJSON reads a JSON document into nil, bool, json.Number, string, []any and
+// *jsonObject values. A key that appears twice keeps its first place and its last value.
+func parseSchemaJSON(text string) (any, error) {
+	decoder := json.NewDecoder(strings.NewReader(text))
+	decoder.UseNumber()
+	document, err := decodeSchemaJSON(decoder)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil, fmt.Errorf("unexpected data after the JSON document")
+	}
+	return document, nil
+}
+
+func decodeSchemaJSON(decoder *json.Decoder) (any, error) {
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, err
+	}
+	delim, isDelim := token.(json.Delim)
+	if !isDelim {
+		return token, nil
+	}
+	switch delim {
+	case '{':
+		object := newJSONObject()
+		for decoder.More() {
+			key, err := decoder.Token()
+			if err != nil {
+				return nil, err
+			}
+			value, err := decodeSchemaJSON(decoder)
+			if err != nil {
+				return nil, err
+			}
+			object.set(key.(string), value)
+		}
+		_, err = decoder.Token()
+		return object, err
+	case '[':
+		array := make([]any, 0)
+		for decoder.More() {
+			value, err := decodeSchemaJSON(decoder)
+			if err != nil {
+				return nil, err
+			}
+			array = append(array, value)
+		}
+		_, err = decoder.Token()
+		return array, err
+	default:
+		return nil, fmt.Errorf("unexpected %q", delim)
+	}
+}
+
+// toJSONValue is the JSON value a parsed YAML value stands for in a schema check: mappings keep
+// their order, integers and other numbers stay distinct, and a value JSON cannot hold, such as
+// NaN, is an error.
+func toJSONValue(value any, schema string) (any, error) {
+	switch v := value.(type) {
+	case nil:
+		return nil, nil
+	case bool, string, json.Number:
+		return v, nil
+	case int64:
+		return json.Number(strconv.FormatInt(v, 10)), nil
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil, jsonConversion(schema)
+		}
+		return json.Number(strconv.FormatFloat(v, 'f', -1, 64)), nil
+	case []byte:
+		return base64.StdEncoding.EncodeToString(v), nil
+	case time.Time:
+		return formatPHPDateTime(v), nil
+	case *time.Time:
+		if v == nil {
+			return nil, nil
+		}
+		return formatPHPDateTime(*v), nil
+	case *TaggedValue:
+		return toJSONValue(v.GetValue(), schema)
+	case *PHPObject:
+		if v == nil {
+			return nil, nil
+		}
+		return v.Serialized, nil
+	case *EnumValue:
+		if v == nil {
+			return nil, nil
+		}
+		if v.HasValue {
+			return toJSONValue(v.Value, schema)
+		}
+		return "!php/enum " + v.Class + "::" + v.Case, nil
+	case *Map:
+		object := newJSONObject()
+		for _, entry := range v.entries {
+			child, err := toJSONValue(entry.Value, schema)
+			if err != nil {
+				return nil, err
+			}
+			object.set(fmt.Sprint(entry.Key), child)
+		}
+		return object, nil
+	case *Object:
+		object := newJSONObject()
+		for _, entry := range v.entries {
+			child, err := toJSONValue(entry.Value, schema)
+			if err != nil {
+				return nil, err
+			}
+			object.set(fmt.Sprint(entry.Key), child)
+		}
+		return object, nil
+	case []any:
+		array := make([]any, len(v))
+		for i, item := range v {
+			child, err := toJSONValue(item, schema)
+			if err != nil {
+				return nil, err
+			}
+			array[i] = child
+		}
+		return array, nil
+	case map[string]any:
+		// A plain Go map has no order to keep.
+		keys := make([]string, 0, len(v))
+		for key := range v {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		object := newJSONObject()
+		for _, key := range keys {
+			child, err := toJSONValue(v[key], schema)
+			if err != nil {
+				return nil, err
+			}
+			object.set(key, child)
+		}
+		return object, nil
+	}
+
+	// Numbers of other Go widths, and pointers to them.
+	reflected := reflect.ValueOf(value)
+	switch reflected.Kind() {
+	case reflect.Pointer:
+		if reflected.IsNil() {
+			return nil, nil
+		}
+		return toJSONValue(reflected.Elem().Interface(), schema)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32:
+		return json.Number(strconv.FormatInt(reflected.Int(), 10)), nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return json.Number(strconv.FormatUint(reflected.Uint(), 10)), nil
+	case reflect.Float32:
+		return toJSONValue(reflected.Float(), schema)
+	}
+	return nil, &validationFailure{
+		"Unable to convert the content to JSON before validating it against schema " + quoted(schema) + ": " + fmt.Sprintf("a value of type %T cannot be JSON encoded", value),
+	}
+}
+
+func jsonConversion(schema string) error {
+	return &validationFailure{
+		"Unable to convert the content to JSON before validating it against schema " + quoted(schema) + ": Inf and NaN cannot be JSON encoded",
+	}
+}
+
+// unsignedKeyword returns a schema keyword that must be a non-negative integer, such as minLength.
+// A keyword with another value is ignored, as in PHP's validator.
+func unsignedKeyword(obj *jsonObject, keyword string) (uint64, bool) {
+	number, ok := obj.vals[keyword].(json.Number)
+	if !ok || !integral(number) {
+		return 0, false
+	}
+	value, err := strconv.ParseUint(number.String(), 10, 64)
+	return value, err == nil
+}
+
+// numberKeyword returns a schema keyword whose value is a number, such as minimum.
+func numberKeyword(obj *jsonObject, keyword string) (float64, bool) {
+	return asFloat(obj.vals[keyword])
+}
+
+func asFloat(value any) (float64, bool) {
+	number, ok := value.(json.Number)
+	if !ok {
+		return 0, false
+	}
+	float, err := number.Float64()
+	return float, err == nil
+}
+
+// integral reports whether a JSON number is written as an integer that fits in 64 bits. PHP's
+// validator tells integers from other numbers the same way: `1` is an integer and `1.0` is not.
+func integral(number json.Number) bool {
+	text := number.String()
+	if text == "" {
+		return false
+	}
+	digits, negative := strings.TrimPrefix(text, "-"), text[0] == '-'
+	if digits == "" || (len(digits) > 1 && digits[0] == '0') {
+		return false
+	}
+	for i := range digits {
+		if digits[i] < '0' || digits[i] > '9' {
+			return false
+		}
+	}
+	if negative {
+		_, err := strconv.ParseInt(text, 10, 64)
+		return err == nil
+	}
+	_, err := strconv.ParseUint(digits, 10, 64)
+	return err == nil
+}
+
+// matchesTypeSpec reports whether data has one of the types the `type` keyword names. A value that
+// names no type, or a type the validator does not know, matches.
+func matchesTypeSpec(data any, types any) bool {
+	switch t := types.(type) {
 	case string:
-		return matchesSingleJSONType(data, t)
+		return matchesJSONType(data, t)
 	case []any:
 		for _, item := range t {
-			if s, ok := item.(string); ok && matchesSingleJSONType(data, s) {
+			if name, ok := item.(string); ok && matchesJSONType(data, name) {
 				return true
 			}
 		}
+		return false
 	}
-	return false
+	return true
 }
 
-func matchesSingleJSONType(data any, want string) bool {
-	switch want {
+func matchesJSONType(data any, expected string) bool {
+	switch expected {
 	case "null":
 		return data == nil
 	case "boolean":
 		_, ok := data.(bool)
 		return ok
+	case "integer":
+		number, ok := data.(json.Number)
+		return ok && integral(number)
+	case "number":
+		_, ok := data.(json.Number)
+		return ok
 	case "string":
 		_, ok := data.(string)
 		return ok
-	case "number":
-		_, ok := data.(float64)
-		return ok
-	case "integer":
-		f, ok := data.(float64)
-		return ok && !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f
 	case "array":
 		_, ok := data.([]any)
 		return ok
 	case "object":
-		_, ok := data.(map[string]any)
+		_, ok := data.(*jsonObject)
 		return ok
 	default:
-		return false
+		return true
 	}
 }
 
+// jsonTypeName is the data's type as PHP's validator names it in a message: the JSON type names,
+// an integer being "integer" and any other number "number".
 func jsonTypeName(data any) string {
-	switch v := data.(type) {
+	switch value := data.(type) {
 	case nil:
 		return "null"
 	case bool:
 		return "boolean"
-	case string:
-		return "string"
-	case float64:
-		if math.Trunc(v) == v {
+	case json.Number:
+		if integral(value) {
 			return "integer"
 		}
 		return "number"
+	case string:
+		return "string"
 	case []any:
 		return "array"
-	case map[string]any:
+	case *jsonObject:
 		return "object"
 	default:
 		return fmt.Sprintf("%T", data)
 	}
 }
 
-func formatTypeSpec(spec any) string {
-	switch t := spec.(type) {
+func formatTypeSpec(types any) string {
+	switch t := types.(type) {
 	case string:
 		return t
 	case []any:
-		parts := make([]string, 0, len(t))
+		names := make([]string, 0, len(t))
 		for _, item := range t {
-			if s, ok := item.(string); ok {
-				parts = append(parts, s)
+			if name, ok := item.(string); ok {
+				names = append(names, name)
 			}
 		}
-		return strings.Join(parts, ", ")
+		return strings.Join(names, ", ")
 	default:
-		return fmt.Sprint(spec)
+		return ""
 	}
 }
 
-func asFloat(v any) (float64, bool) {
-	f, ok := v.(float64)
-	return f, ok
+// phpNumber is a schema's number the way PHP casts it to a string for a message.
+func phpNumber(value any) string {
+	if number, ok := value.(json.Number); ok {
+		if integral(number) {
+			return number.String()
+		}
+		float, err := number.Float64()
+		if err != nil {
+			return number.String()
+		}
+		if float == math.Trunc(float) && math.Abs(float) < 1e15 {
+			return strconv.FormatFloat(float, 'f', 0, 64)
+		}
+		return strconv.FormatFloat(float, 'f', -1, 64)
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return fmt.Sprint(value)
+	}
+	return string(encoded)
 }
 
-func jsonDeepEqual(a, b any) bool {
-	return reflect.DeepEqual(a, b)
+// jsonEqual compares two JSON values as PHP's validator does: integers equal integers, any other
+// number equals a number with the same value, and objects equal whatever the order of their keys.
+func jsonEqual(a, b any) bool {
+	switch x := a.(type) {
+	case nil:
+		return b == nil
+	case bool:
+		y, ok := b.(bool)
+		return ok && x == y
+	case string:
+		y, ok := b.(string)
+		return ok && x == y
+	case json.Number:
+		y, ok := b.(json.Number)
+		return ok && numbersEqual(x, y)
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !jsonEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case *jsonObject:
+		y, ok := b.(*jsonObject)
+		if !ok || x.length() != y.length() {
+			return false
+		}
+		for _, key := range x.keys {
+			other, present := y.get(key)
+			if !present || !jsonEqual(x.vals[key], other) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func numbersEqual(a, b json.Number) bool {
+	aIntegral, bIntegral := integral(a), integral(b)
+	if aIntegral != bIntegral {
+		return false
+	}
+	if aIntegral {
+		x, _ := new(big.Int).SetString(a.String(), 10)
+		y, _ := new(big.Int).SetString(b.String(), 10)
+		return x.Cmp(y) == 0
+	}
+	x, xErr := a.Float64()
+	y, yErr := b.Float64()
+	return xErr == nil && yErr == nil && x == y
+}
+
+func containsJSONValue(values []any, value any) bool {
+	for _, candidate := range values {
+		if jsonEqual(candidate, value) {
+			return true
+		}
+	}
+	return false
+}
+
+// percentEncodeSegment percent-encodes one path segment the way PHP's rawurlencode() does.
+func percentEncodeSegment(segment string) string {
+	var out strings.Builder
+	out.Grow(len(segment))
+	for i := range segment {
+		c := segment[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '~' {
+			out.WriteByte(c)
+		} else {
+			out.WriteByte('%')
+			out.WriteByte(hexDigitUpper(c >> 4))
+			out.WriteByte(hexDigitUpper(c & 0x0f))
+		}
+	}
+	return out.String()
+}
+
+// percentDecode decodes %XX sequences the way PHP's rawurldecode() does: a sequence that is not
+// one stays as it is, and bytes that are not UTF-8 become U+FFFD.
+func percentDecode(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			high, highOK := hexValue(s[i+1])
+			low, lowOK := hexValue(s[i+2])
+			if highOK && lowOK {
+				out.WriteByte(high<<4 | low)
+				i += 2
+				continue
+			}
+		}
+		out.WriteByte(s[i])
+	}
+	return strings.ToValidUTF8(out.String(), "\uFFFD")
+}
+
+func hexValue(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
 }

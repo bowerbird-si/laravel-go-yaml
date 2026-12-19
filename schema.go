@@ -3,16 +3,13 @@
 package yaml
 
 import (
-	"encoding/base64"
 	"fmt"
-	"net/url"
 	"os"
 	"path"
 	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 )
 
 // SchemaNone is the sentinel returned by SchemaResolver.Resolve when a document
@@ -66,7 +63,7 @@ func FileUriFromPath(p string) string {
 	}
 	parts := strings.Split(p, "/")
 	for i, seg := range parts {
-		parts[i] = rawURLEncode(seg)
+		parts[i] = percentEncodeSegment(seg)
 	}
 	encoded := drive + strings.Join(parts, "/")
 	if strings.HasPrefix(encoded, "/") {
@@ -87,33 +84,11 @@ func FileUriToPath(uri string) (string, bool) {
 	if host != "" && host != "localhost" {
 		return "", false
 	}
-	decoded, err := rawURLDecode(m[2])
-	if err != nil {
-		decoded = m[2]
-	}
-	p := "/" + strings.TrimLeft(decoded, "/")
+	p := "/" + strings.TrimLeft(percentDecode(m[2]), "/")
 	if reWinLeadingDrive.MatchString(p) {
 		p = strings.ToLower(p[1:2]) + p[2:]
 	}
 	return p, true
-}
-
-// rawURLEncode mimics PHP rawurlencode (RFC 3986 unreserved characters kept).
-func rawURLEncode(s string) string {
-	var sb strings.Builder
-	sb.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-			c == '-' || c == '_' || c == '.' || c == '~' {
-			sb.WriteByte(c)
-		} else {
-			sb.WriteByte('%')
-			sb.WriteByte(hexDigitUpper(c >> 4))
-			sb.WriteByte(hexDigitUpper(c & 0x0f))
-		}
-	}
-	return sb.String()
 }
 
 func hexDigitUpper(n byte) byte {
@@ -121,12 +96,6 @@ func hexDigitUpper(n byte) byte {
 		return '0' + n
 	}
 	return 'A' + (n - 10)
-}
-
-// rawURLDecode mimics PHP rawurldecode (percent-decoding without converting '+'
-// to space).
-func rawURLDecode(s string) (string, error) {
-	return url.PathUnescape(s)
 }
 
 // FileHeaderSchemaResolver resolves JSON Schema locations declared in YAML
@@ -174,9 +143,7 @@ func (r *FileHeaderSchemaResolver) Resolve(content string, file string) string {
 	}
 
 	isAbs := isAbsoluteSchemaPath(schema)
-	if dec, err := rawURLDecode(schema); err == nil {
-		schema = dec
-	}
+	schema = percentDecode(schema)
 
 	if file != "" && !isAbs {
 		dir := phpDirname(file)
@@ -249,6 +216,19 @@ func phpDirname(p string) string {
 // corresponding to a JSON Pointer (for example "/when@prod/framework" or
 // "/handlers/0/type"), matching SchemaValidator::locateLine().
 func LocateLine(content string, pointer string) int {
+	return locateLineIn(splitLines(content), pointer)
+}
+
+// splitLines is content as lines, one per LF, CR or CRLF.
+func splitLines(content string) []string {
+	content = strings.ReplaceAll(content, "\r\n", "\n")
+	content = strings.ReplaceAll(content, "\r", "\n")
+	return strings.Split(content, "\n")
+}
+
+// locateLineIn is LocateLine on lines split once, so that locating many violations does not copy
+// the content again. The lines are left as they were found.
+func locateLineIn(lines []string, pointer string) int {
 	trimmed := strings.Trim(pointer, "/")
 	segments := make([]string, 0)
 	if trimmed != "" {
@@ -261,21 +241,19 @@ func LocateLine(content string, pointer string) int {
 		}
 	}
 
-	content = strings.ReplaceAll(content, "\r\n", "\n")
-	content = strings.ReplaceAll(content, "\r", "\n")
-	lines := strings.Split(content, "\n")
-
 	line := 0
 	start := 0
 	end := len(lines)
 	indent := -1
+	// The lines a sequence dash was blanked out on, with their original text.
+	blanked := make(map[int]string)
 
 	for _, seg := range segments {
 		var located [4]int
 		found := false
 		if isDigits(seg) {
 			idx, _ := strconv.Atoi(seg)
-			located, found = locateSequenceItem(lines, idx, start, end, indent)
+			located, found = locateSequenceItem(lines, idx, start, end, indent, blanked)
 		}
 		if !found {
 			located, found = locateMappingKey(lines, seg, start, end, indent)
@@ -286,6 +264,10 @@ func LocateLine(content string, pointer string) int {
 		line, start, end, indent = located[0], located[1], located[2], located[3]
 	}
 
+	// The lines are shared by every violation of the document: each one must find them as they are.
+	for i, original := range blanked {
+		lines[i] = original
+	}
 	return line
 }
 
@@ -312,7 +294,7 @@ func locateMappingKey(lines []string, key string, start, end, indent int) ([4]in
 	return [4]int{}, false
 }
 
-func locateSequenceItem(lines []string, index int, start, end, indent int) ([4]int, bool) {
+func locateSequenceItem(lines []string, index, start, end, indent int, blanked map[int]string) ([4]int, bool) {
 	itemIndent := -1
 	found := 0
 
@@ -336,7 +318,10 @@ func locateSequenceItem(lines []string, index int, start, end, indent int) ([4]i
 			continue
 		}
 		childrenEnd := endOfYAMLNode(lines, i+1, end, lineIndent, false)
+		// Blank out the dash so a key written on the item line ("- name: a") is seen as a child of
+		// the item, indented past it.
 		if dashPos := strings.IndexByte(lines[i], '-'); dashPos >= 0 {
+			blanked[i] = lines[i]
 			lines[i] = lines[i][:dashPos] + " " + lines[i][dashPos+1:]
 		}
 		return [4]int{i + 1, i, childrenEnd, lineIndent}, true
@@ -367,62 +352,6 @@ func significantLineIndent(line string) (int, bool) {
 		return 0, false
 	}
 	return len(line) - len(trimmed), true
-}
-
-// NormalizeForJSON converts parsed YAML values (including *TaggedValue, *Map,
-// *Object, *EnumValue, and non-UTF-8 binary strings) into standard Go values
-// ready for encoding/json or JSON Schema validation.
-func NormalizeForJSON(value any) any {
-	switch v := value.(type) {
-	case *TaggedValue:
-		if v == nil {
-			return nil
-		}
-		return NormalizeForJSON(v.Value)
-	case TaggedValue:
-		return NormalizeForJSON(v.Value)
-	case *EnumValue:
-		if v == nil {
-			return nil
-		}
-		if v.HasValue {
-			return v.Value
-		}
-		return fmt.Sprintf("!php/enum %s::%s", v.Class, v.Case)
-	case *Map:
-		if v == nil {
-			return nil
-		}
-		out := make(map[string]any, len(v.entries))
-		for _, e := range v.entries {
-			out[fmt.Sprint(e.Key)] = NormalizeForJSON(e.Value)
-		}
-		return out
-	case *Object:
-		if v == nil {
-			return nil
-		}
-		out := make(map[string]any, len(v.entries))
-		for _, e := range v.entries {
-			out[fmt.Sprint(e.Key)] = NormalizeForJSON(e.Value)
-		}
-		return out
-	case []any:
-		out := make([]any, len(v))
-		for i, item := range v {
-			out[i] = NormalizeForJSON(item)
-		}
-		return out
-	case string:
-		if !utf8.ValidString(v) {
-			return base64.StdEncoding.EncodeToString([]byte(v))
-		}
-		return v
-	case []byte:
-		return base64.StdEncoding.EncodeToString(v)
-	default:
-		return value
-	}
 }
 
 // UnsupportedSchemaValidator is the default SchemaValidator when no JSON Schema
