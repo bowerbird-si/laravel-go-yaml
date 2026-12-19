@@ -5,7 +5,7 @@ Install `laravel-go-yaml`, parse and dump your first YAML document, and register
 ## Prerequisites
 
 - Go 1.27 or newer (`go.mod` sets `go 1.27`).
-- Optional: Laravel for Go (`go.laravel.com v0.3.0`) if you use the `laravelyaml` adapter. The root `yaml` package uses only the Go standard library.
+- Optional: Laravel for Go (`go.laravel.com v0.4.0`) if you use the `laravelyaml` adapter. The root `yaml` package uses only the Go standard library.
 
 ## Installation
 
