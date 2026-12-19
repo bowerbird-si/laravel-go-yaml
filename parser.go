@@ -194,7 +194,7 @@ func (p *Parser) ParseFile(filename string, flags Flag) (any, error) {
 			return nil, NewParseError(fmt.Sprintf(`File "%s" cannot be read.`, filename), -1, "", "", false, err)
 		}
 		if int64(len(data)) > p.cfg.maxInputBytes {
-			return nil, NewParseError(fmt.Sprintf("Maximum input size of %d bytes exceeded.", p.cfg.maxInputBytes), -1, "", filename, true, nil)
+			return nil, NewParseError(fmt.Sprintf("YAML input size exceeds maximum allowed limit of %d bytes.", p.cfg.maxInputBytes), -1, "", filename, true, nil)
 		}
 	} else {
 		data, err = io.ReadAll(f)
@@ -208,7 +208,7 @@ func (p *Parser) ParseFile(filename string, flags Flag) (any, error) {
 
 func (p *Parser) parseWithFilename(input string, flags Flag, filename string, hasFile bool) (any, error) {
 	if p.cfg.maxInputBytes > 0 && int64(len(input)) > p.cfg.maxInputBytes {
-		return nil, NewParseError(fmt.Sprintf("Maximum input size of %d bytes exceeded.", p.cfg.maxInputBytes), -1, "", filename, hasFile, nil)
+		return nil, NewParseError(fmt.Sprintf("YAML input size (%d bytes) exceeds maximum allowed limit of %d bytes.", len(input), p.cfg.maxInputBytes), -1, "", filename, hasFile, nil)
 	}
 	if !utf8.ValidString(input) {
 		return nil, NewParseError("The YAML value does not appear to be valid UTF-8.", -1, "", filename, hasFile, nil)
