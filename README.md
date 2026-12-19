@@ -74,6 +74,12 @@ The port also has limits PHP doesn't have. Input over 16 MiB, more than 250,000 
 
 See [docs/migrating-from-php.md](docs/migrating-from-php.md) for the full API mapping and migration notes.
 
+## Provenance
+
+The parser, the dumper, the escapes and the schema header resolver are translated from `symfony/yaml` 8.2.1 (MIT). [`NOTICE`](NOTICE) keeps its licence.
+
+`symfony/yaml`'s `lint:yaml` command validates schemas with `opis/json-schema` (Apache-2.0). `yaml.LocalSchemaValidator` is an independent implementation of what that command does: it was written from the fixtures the command generates, which record its output, and reproduces their messages. No code, data or table was copied, translated or adapted from `opis/json-schema`.
+
 ## Installation and configuration
 
 Install the module with `go get github.com/bowerbird-si/laravel-go-yaml@latest`. Import `github.com/bowerbird-si/laravel-go-yaml` for the stdlib-only core package, or register `laravelyaml.New()` from `github.com/bowerbird-si/laravel-go-yaml/laravelyaml` in your Laravel for Go application for bounded HTTP helpers and the `lint:yaml` command.
