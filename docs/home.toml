@@ -1,10 +1,10 @@
 tagline = "YAML parser, dumper, custom tags, anchors, aliases, dates, and linter for Go and Laravel for Go."
-lead = "Go port of symfony/yaml v8.2.1 with a zero-dependency core package, bounded alias expansion and nesting limits, local JSON Schema linting, and a Laravel for Go adapter. Tested against 235 PHP-generated parity fixtures."
+lead = "Go port of symfony/yaml v8.2.1 with a zero-dependency core package, bounded alias expansion and nesting limits, local JSON Schema linting, and a Laravel for Go adapter. Tested against 317 PHP-generated parity fixtures."
 install = "go get github.com/bowerbird-si/laravel-go-yaml@latest"
 
 [[feature]]
-title = "Full symfony/yaml v8.2.1 parity"
-text = "Block and flow styles, literal and folded block scalars, anchors, aliases, merge keys, dates, built-in and custom tags, and all PARSE_* and DUMP_* flags verified against 235 PHP fixtures."
+title = "The behaviour of symfony/yaml v8.2.1, verified"
+text = "Block and flow styles, literal and folded block scalars, anchors, aliases, merge keys, dates, built-in and custom tags, and all PARSE_* and DUMP_* flags verified against 317 PHP fixtures, 73 of them the output of the lint:yaml command itself."
 
 [[feature]]
 title = "Zero-dependency core"

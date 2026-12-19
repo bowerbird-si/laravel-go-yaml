@@ -31,8 +31,6 @@ const (
 	maxValidationSteps = 1_000_000
 	// maxViolations is how many violations one document reports, the most PHP's validator returns.
 	maxViolations = 100
-	// maxLoadedSchemaBytes is the total size of the documents loaded through `$ref`.
-	maxLoadedSchemaBytes = 64 * 1024 * 1024
 )
 
 // LocalSchemaValidator validates parsed YAML documents against local JSON
@@ -237,6 +235,10 @@ func canonicalPath(path string) (string, error) {
 	return filepath.EvalSymlinks(path)
 }
 
+// maxLoadedBytes is the total size of the documents one validation may load through `$ref`: sixteen
+// schema files' worth, 64 MiB with the default size cap.
+func (v *LocalSchemaValidator) maxLoadedBytes() int64 { return 16 * v.maxSchemaBytes }
+
 // readSchemaDocument loads a local schema document. PHP's validator reports a schema that is
 // missing, that is not a file and that is not JSON the same way: as not found.
 func (v *LocalSchemaValidator) readSchemaDocument(path, named string) (any, error) {
@@ -299,8 +301,8 @@ func (c *refChain) document(v *LocalSchemaValidator, path string) (any, error) {
 	if info, err := os.Stat(path); err == nil {
 		size = info.Size()
 	}
-	if c.loadedBytes+size > maxLoadedSchemaBytes {
-		return nil, invalidSchema(c.displaySchema, fmt.Sprintf("The schema documents loaded through \"$ref\" exceed %d bytes in total.", maxLoadedSchemaBytes))
+	if limit := v.maxLoadedBytes(); c.loadedBytes+size > limit {
+		return nil, invalidSchema(c.displaySchema, fmt.Sprintf("The schema documents loaded through \"$ref\" exceed %d bytes in total.", limit))
 	}
 	document, err := v.readSchemaDocument(path, c.displaySchema)
 	if err != nil {

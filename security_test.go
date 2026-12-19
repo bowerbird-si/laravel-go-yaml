@@ -378,3 +378,62 @@ func TestSecurityLintArgumentsMatchTheCommand(t *testing.T) {
 		t.Fatalf("a schema with schema checking turned off: %v", err)
 	}
 }
+
+func TestSecuritySchemaValidatorCapsSchemaBytes(t *testing.T) {
+	dir := t.TempDir()
+	validator := yaml.NewLocalSchemaValidator(yaml.WithMaxSchemaBytes(1024))
+
+	// A schema file past the cap is not loaded.
+	schema := writeSchema(t, dir, "big.json", `{"type": "integer"}`+strings.Repeat(" ", 1024))
+	_, err := validator.Validate(int64(1), schema, "")
+	if err == nil || !strings.Contains(err.Error(), "Schema exceeds maximum size of 1024 bytes.") || !errors.Is(err, yaml.ErrRuntime) {
+		t.Fatalf("a schema past the cap: %v", err)
+	}
+
+	// One within it is.
+	schema = writeSchema(t, dir, "small.json", `{"type": "integer"}`)
+	if violations, err := validator.Validate(int64(1), schema, ""); err != nil || len(violations) != 0 {
+		t.Fatalf("a schema within the cap: %d violations, %v", len(violations), err)
+	}
+}
+
+func TestSecuritySchemaValidatorCapsLoadedDocuments(t *testing.T) {
+	dir := t.TempDir()
+	// Each referenced document is 1020 bytes. Sixteen fill the budget of sixteen schema files;
+	// the seventeenth is past it.
+	const documents = 17
+	references := make([]string, 0, documents)
+	for index := range documents {
+		writeSchema(t, dir, fmt.Sprintf("part%d.json", index), `{"type": "integer"}`+strings.Repeat(" ", 1000))
+		references = append(references, fmt.Sprintf(`{"$ref": "part%d.json"}`, index))
+	}
+	allOf := func(count int) string {
+		return `{"allOf": [` + strings.Join(references[:count], ", ") + `]}`
+	}
+	validator := yaml.NewLocalSchemaValidator(yaml.WithMaxSchemaBytes(1024))
+
+	schema := writeSchema(t, dir, "sixteen.json", allOf(16))
+	if violations, err := validator.Validate(int64(1), schema, ""); err != nil || len(violations) != 0 {
+		t.Fatalf("sixteen documents: %d violations, %v", len(violations), err)
+	}
+
+	schema = writeSchema(t, dir, "seventeen.json", allOf(17))
+	_, err := validator.Validate(int64(1), schema, "")
+	if err == nil || !strings.Contains(err.Error(), `The schema documents loaded through "$ref" exceed 16384 bytes in total.`) {
+		t.Fatalf("seventeen documents: %v", err)
+	}
+}
+
+func TestDumpEmptyMappingAsSequence(t *testing.T) {
+	// PHP has one empty array: an empty mapping dumps as a sequence under the flag, as an empty
+	// list does.
+	for _, empty := range []any{yaml.NewMap(), map[string]any{}} {
+		dumped, err := yaml.DumpWith(empty, 2, 4, yaml.DumpEmptyArrayAsSequence)
+		if err != nil || dumped != "[]" {
+			t.Errorf("%T with DUMP_EMPTY_ARRAY_AS_SEQUENCE: %q, %v", empty, dumped, err)
+		}
+		if dumped, err = yaml.DumpWith(empty, 2, 4, 0); err != nil || dumped != "{}" {
+			t.Errorf("%T without the flag: %q, %v", empty, dumped, err)
+		}
+	}
+}

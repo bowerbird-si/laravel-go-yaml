@@ -8,4 +8,8 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ### Added
 
-- The package scaffold.
+- Framework-free `yaml` package porting `symfony/yaml` v8.2.1: block and inline YAML parser, dumper, escapes, tags, dates, parse and dump flags, parser limits, constant and enum allowlists, `FileHeaderSchemaResolver`, `FileUri`, local-only `LocalSchemaValidator` with YAML line locator, and `Linter` (`txt`, `json`, `github`, `gitlab`).
+- Laravel for Go `v0.4.0` adapter `laravelyaml` with `Config`, `Service`, bounded HTTP request, upload and response helpers, and the `lint:yaml` console command.
+- 317 PHP-generated conformance fixtures across 9 groups, 73 of them running `symfony/yaml`'s `lint:yaml` itself, and 4 fuzz targets with committed seed corpora.
+- Resource limits PHP doesn't have: `WithMaxInputBytes`, `WithMaxNodes`, `WithMaxExpandedNodes` and `WithMaxExpandedBytes` (aliases to scalars included); a schema validation that fails closed past depth 128, a million checks or 64 MiB of `$ref` documents; `Linter.LintReader` and `Linter.LintArguments` for bounded reads and for what a `lint:yaml` invocation names.
+- Package documentation under `docs/`, `docs/home.toml`, and `design/threat-model.md`.
