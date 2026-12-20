@@ -6,6 +6,8 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-20
+
 ### Added
 
 - Framework-free `yaml` package porting `symfony/yaml` v8.2.1: block and inline YAML parser, dumper, escapes, tags, dates, parse and dump flags, parser limits, constant and enum allowlists, `FileHeaderSchemaResolver`, `FileUri`, local-only `LocalSchemaValidator` with YAML line locator, and `Linter` (`txt`, `json`, `github`, `gitlab`).
