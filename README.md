@@ -91,7 +91,7 @@ See the [guide](docs/index.md) for full documentation, recipes, and security lim
 <!-- kit:compatibility -->
 | Module | Framework | Lowest supported | Latest tested | Go |
 | --- | --- | --- | --- | --- |
-| `github.com/bowerbird-si/laravel-go-yaml` | `go.laravel.com` v0.4.0 | v0.4.0 | v0.4.0 | 1.27 |
+| `github.com/bowerbird-si/laravel-go-yaml` | `go.laravel.com` v0.7.0 | v0.7.0 | v0.7.0 | 1.27 |
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
