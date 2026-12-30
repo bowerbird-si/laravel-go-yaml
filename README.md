@@ -64,11 +64,11 @@ Every `diverged` row in `parity.toml` is listed here, and the one row that is st
 - **`Yaml::PARSE_OBJECT` (`parse.php_object`):** Go does not execute PHP `unserialize()` or instantiate arbitrary classes. When `yaml.ParseObject` is enabled, `!php/object` returns an inert `*yaml.PHPObject` holding the raw serialized string; when disabled, it returns `nil` or `*yaml.ParseError` under `yaml.ParseExceptionOnInvalidType`, matching PHP.
 - **`Yaml::PARSE_CONSTANT` (`parse.php_constant`):** Go has no runtime PHP constant or enum registry. When `yaml.ParseConstant` is enabled, `!php/const` and `!php/enum` resolve only against explicit allowlists passed via `yaml.WithConstants` and `yaml.WithEnums`.
 - **`Yaml::DUMP_OBJECT` and `Yaml::DUMP_EXCEPTION_ON_INVALID_TYPE` (`dump.php_object_and_invalid_type`):** Go does not serialize arbitrary values into PHP `serialize()` format. `yaml.DumpObject` emits `!php/object` only for explicit `*yaml.PHPObject` values; use `yaml.DumpObjectAsMap` to dump `*yaml.Object` values or Go structs as mappings.
-- **`lint.formats`:** the JSON report, the GitHub annotations and the exit codes of `lint:yaml` are PHP's, except that PHP escapes non-ASCII characters in JSON as `\uXXXX`. The text report keeps PHP's wording as plain lines instead of console blocks, a GitLab fingerprint is the port's own 64-bit hash, and a directory's files are reported sorted by path.
+- **`lint.formats`:** the JSON report, the GitHub annotations and the exit codes of `lint:yaml` are PHP's. The text report keeps PHP's wording as plain lines instead of console blocks, a GitLab fingerprint is the port's own 64-bit hash, and a directory's files are reported sorted by path.
 
 The row that is still planned:
 
-- **`schema.validator.keywords`:** PHP validates schemas with `opis/json-schema`. The port checks `type`, `const`, `enum`, the length, number, item and property limits, `items`, `properties`, `additionalProperties`, `$ref`, `allOf`, `anyOf`, `oneOf`, `not` and boolean schemas, with PHP's messages. It ignores the other keywords, `pattern`, `format` and `if` among them: a file that breaks one of them passes `lint:yaml` here, where PHP's `lint:yaml` fails it.
+- **`schema.validator.keywords`:** The linter checks common JSON Schema rules, including patterns, dependencies and conditionals. Use portable patterns. PHP uses PCRE. The ports use their native regular expression engines. Keywords such as `format` and `contentSchema` are ignored. See [supported rules](docs/linting-and-schemas.md).
 
 The port also has limits PHP doesn't have. Input over 16 MiB, more than 250,000 nodes or more than 64 MiB of values behind aliases is rejected, aliases to scalars included. A schema `$ref` chain stops at 128 levels and a schema at a million checks: a file past either is reported invalid. See [Security](docs/security.md).
 
@@ -95,7 +95,7 @@ See the [guide](docs/index.md) for full documentation, recipes, and security lim
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-33 tests · 317 PHP fixtures · 4 fuzz targets (counted by `kit readme`)
+40 tests · 317 PHP fixtures · 4 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

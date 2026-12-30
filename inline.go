@@ -349,12 +349,14 @@ func (ic *inlineContext) parseSequence(sequence string, i *int, refs map[string]
 	*i++
 
 	lastToken := ""
+	charged := 0
 	for *i < length {
+		if err := ic.state.addNodes(int64(len(output)-charged), ic.parsedLineNumber+1, "", ic.parsedFilename, ic.hasParsedFilename); err != nil {
+			return nil, err
+		}
+		charged = len(output)
 		ch := sequence[*i]
 		if ch == ']' {
-			if err := ic.state.addNodes(int64(len(output)), ic.parsedLineNumber+1, "", ic.parsedFilename, ic.hasParsedFilename); err != nil {
-				return nil, err
-			}
 			return output, nil
 		}
 		if ch == ',' || ch == ' ' {
@@ -554,15 +556,17 @@ func (ic *inlineContext) parseMapping(mapping string, i *int, refs map[string]an
 	*i++
 	allowOverwrite := false
 
+	charged := 0
 	for *i < length {
+		if err := ic.state.addNodes(int64(output.Len()-charged), ic.parsedLineNumber+1, "", ic.parsedFilename, ic.hasParsedFilename); err != nil {
+			return nil, err
+		}
+		charged = output.Len()
 		switch mapping[*i] {
 		case ' ', ',', '\n':
 			*i++
 			continue
 		case '}':
-			if err := ic.state.addNodes(int64(output.Len()), ic.parsedLineNumber+1, "", ic.parsedFilename, ic.hasParsedFilename); err != nil {
-				return nil, err
-			}
 			if ic.objectForMap {
 				obj := &Object{}
 				for _, e := range output.entries {

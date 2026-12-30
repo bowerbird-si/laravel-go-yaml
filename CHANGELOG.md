@@ -6,6 +6,32 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** the linter checks more JSON Schema rules. Files that used to pass may now fail.
+  It checks patterns, property names, dependencies, numeric multiples, tuple entries, array
+  matches and conditional branches. It rejects invalid type names and nonpositive divisors.
+- **Breaking:** JSON lint reports escape non-ASCII characters. The last schema switch wins.
+  These changes follow symfony/yaml 8.2.1.
+- The parser counts entries as it reads block and flow collections.
+
+### Migration from 0.2
+
+Check schemas before upgrading. For example, a value of `3` now fails a `multipleOf` rule of `2`.
+Use a matching value or adjust the rule. Compare decoded JSON when checking report contents.
+
+Before:
+
+```yaml
+workers: 3
+```
+
+After:
+
+```yaml
+workers: 4
+```
+
 ## [0.2.0] - 2026-12-28
 
 Requires `go.laravel.com` v0.7.0 (was v0.4.0).

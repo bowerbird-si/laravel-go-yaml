@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
+	"regexp/syntax"
 	"sort"
 	"strconv"
 	"strings"
@@ -40,7 +42,8 @@ const (
 // It checks the keywords PHP's validator checks and that need no other package: type, const, enum,
 // minLength, maxLength, minimum, maximum, exclusiveMinimum, exclusiveMaximum, minProperties,
 // maxProperties, required, properties, additionalProperties, minItems, maxItems, uniqueItems,
-// items, anyOf, allOf, oneOf, not and `$ref`. The messages and their order are PHP's.
+// items, prefixItems, contains, minContains, maxContains, pattern, patternProperties, propertyNames,
+// multipleOf, dependentRequired, dependentSchemas, if, then, else, anyOf, allOf, oneOf, not and $ref.
 //
 // Remote http:// and https:// schemas and $ref targets are rejected. Local schema reads are
 // capped at MaxSchemaBytes (default 4 MiB), `$ref` cycles are detected safely, and a validation
@@ -141,7 +144,7 @@ func (v *LocalSchemaValidator) Validate(data any, schema string, content string)
 	for i, failure := range val.errors {
 		property := strings.Trim(failure.pointer, "/")
 		message := failure.message
-		if property != "" {
+		if property != "" && property != "0" {
 			message = strings.ReplaceAll(property, "/", ".") + ": " + message
 		}
 		out[i] = SchemaError{Message: message, Line: locateLineIn(lines, failure.pointer)}
@@ -237,7 +240,12 @@ func canonicalPath(path string) (string, error) {
 
 // maxLoadedBytes is the total size of the documents one validation may load through `$ref`: sixteen
 // schema files' worth, 64 MiB with the default size cap.
-func (v *LocalSchemaValidator) maxLoadedBytes() int64 { return 16 * v.maxSchemaBytes }
+func (v *LocalSchemaValidator) maxLoadedBytes() int64 {
+	if v.maxSchemaBytes > math.MaxInt64/16 {
+		return math.MaxInt64
+	}
+	return 16 * v.maxSchemaBytes
+}
 
 // readSchemaDocument loads a local schema document. PHP's validator reports a schema that is
 // missing, that is not a file and that is not JSON the same way: as not found.
@@ -254,7 +262,7 @@ func (v *LocalSchemaValidator) readSchemaDocument(path, named string) (any, erro
 		return nil, schemaNotFound(named)
 	}
 	defer file.Close()
-	text, err := io.ReadAll(io.LimitReader(file, v.maxSchemaBytes+1))
+	text, err := readAtMost(file, v.maxSchemaBytes)
 	if err != nil || int64(len(text)) > v.maxSchemaBytes || !utf8.Valid(text) {
 		return nil, schemaNotFound(named)
 	}
@@ -279,7 +287,36 @@ type refChain struct {
 	// loadedBytes is the total size of the documents.
 	loadedBytes int64
 	// steps is the number of schema checks made so far.
-	steps int
+	steps    int
+	patterns map[string]*regexp.Regexp
+}
+
+// Compile each expression once per validation. Bound the expanded program too,
+// since a short counted repetition can expand to many instructions.
+func (c *refChain) pattern(source string) (*regexp.Regexp, error) {
+	if rx := c.patterns[source]; rx != nil {
+		return rx, nil
+	}
+	if len(source) > 512 || len(c.patterns) >= 64 {
+		return nil, invalidSchema(c.displaySchema, "Schema pattern limit exceeded")
+	}
+	tree, err := syntax.Parse(source, syntax.Perl)
+	if err != nil {
+		return nil, invalidSchema(c.displaySchema, "Invalid or unsupported schema pattern")
+	}
+	program, err := syntax.Compile(tree.Simplify())
+	if err != nil || len(program.Inst) > 4096 {
+		return nil, invalidSchema(c.displaySchema, "Schema pattern limit exceeded")
+	}
+	rx, err := regexp.Compile(source)
+	if err != nil {
+		return nil, invalidSchema(c.displaySchema, "Invalid or unsupported schema pattern")
+	}
+	if c.patterns == nil {
+		c.patterns = make(map[string]*regexp.Regexp)
+	}
+	c.patterns[source] = rx
+	return rx, nil
 }
 
 // tick charges one schema check, and fails closed when a schema has multiplied its checks past the
@@ -301,7 +338,7 @@ func (c *refChain) document(v *LocalSchemaValidator, path string) (any, error) {
 	if info, err := os.Stat(path); err == nil {
 		size = info.Size()
 	}
-	if limit := v.maxLoadedBytes(); c.loadedBytes+size > limit {
+	if limit := v.maxLoadedBytes(); size > limit-c.loadedBytes {
 		return nil, invalidSchema(c.displaySchema, fmt.Sprintf("The schema documents loaded through \"$ref\" exceed %d bytes in total.", limit))
 	}
 	document, err := v.readSchemaDocument(path, c.displaySchema)
@@ -328,7 +365,9 @@ type validation struct {
 }
 
 func (val *validation) add(pointer, message string) {
-	val.errors = append(val.errors, pointerMessage{pointer: pointer, message: message})
+	if len(val.errors) < maxViolations {
+		val.errors = append(val.errors, pointerMessage{pointer: pointer, message: message})
+	}
 }
 
 // node checks data against one schema (Symfony\Component\Yaml\Schema\SchemaValidator::validate()).
@@ -374,6 +413,37 @@ func (val *validation) node(data, schema, rootDoc any, baseFile, pointer string,
 		}
 	}
 
+	if types, ok := obj.get("type"); ok {
+		names, array := types.([]any)
+		if !array {
+			if _, ok := types.(string); !ok {
+				return invalidSchema(state.displaySchema, "type can only be a string or an array of string")
+			}
+			names = []any{types}
+		}
+		if len(names) == 0 {
+			return invalidSchema(state.displaySchema, "type cannot be an empty array")
+		}
+		for _, name := range names {
+			switch name {
+			case "integer", "number", "boolean", "array", "object", "null", "string":
+			default:
+				return invalidSchema(state.displaySchema, fmt.Sprintf("type contains invalid json type: %v", name))
+			}
+		}
+	}
+	if obj.has("multipleOf") {
+		divisor, ok := numberKeyword(obj, "multipleOf")
+		if !ok {
+			return invalidSchema(state.displaySchema, "multipleOf must be a valid number (integer or float)")
+		}
+		if divisor <= 0 {
+			return invalidSchema(state.displaySchema, "multipleOf must be greater than zero")
+		}
+	}
+	if _, tuple := obj.at("items").([]any); tuple {
+		return invalidSchema(state.displaySchema, "items must contain a valid json schema")
+	}
 	if types, ok := obj.get("type"); ok && !matchesTypeSpec(data, types) {
 		val.add(pointer, fmt.Sprintf("The data (%s) must match the type: %s", jsonTypeName(data), formatTypeSpec(types)))
 	}
@@ -388,6 +458,15 @@ func (val *validation) node(data, schema, rootDoc any, baseFile, pointer string,
 
 	// String keywords.
 	if s, ok := data.(string); ok {
+		if pattern, ok := obj.at("pattern").(string); ok {
+			rx, err := state.pattern(pattern)
+			if err != nil {
+				return err
+			}
+			if !rx.MatchString(s) {
+				val.add(pointer, "The string should match pattern: "+pattern)
+			}
+		}
 		length := utf8.RuneCountInString(s)
 		if min, ok := unsignedKeyword(obj, "minLength"); ok && uint64(length) < min {
 			val.add(pointer, fmt.Sprintf("Minimum string length is %d, found %d", min, length))
@@ -399,6 +478,12 @@ func (val *validation) node(data, schema, rootDoc any, baseFile, pointer string,
 
 	// Numeric keywords.
 	if number, ok := asFloat(data); ok {
+		if divisor, ok := numberKeyword(obj, "multipleOf"); ok {
+			q := number / divisor
+			if math.IsInf(q, 0) || math.Abs(q-math.Round(q)) > 2.22e-16*math.Abs(q) {
+				val.add(pointer, "Number must be a multiple of "+phpNumber(obj.at("multipleOf")))
+			}
+		}
 		if min, ok := numberKeyword(obj, "minimum"); ok && number < min {
 			val.add(pointer, "Number must be greater than or equal to "+phpNumber(obj.vals["minimum"]))
 		}
@@ -433,6 +518,40 @@ func (val *validation) node(data, schema, rootDoc any, baseFile, pointer string,
 			}
 		}
 
+		if names, ok := obj.get("propertyNames"); ok {
+			before := len(val.errors)
+			for _, key := range object.keys {
+				if err := val.node(key, names, rootDoc, baseFile, pointer, depth+1); err != nil {
+					return err
+				}
+				if len(val.errors) > before {
+					break
+				}
+			}
+		}
+		if required, ok := obj.at("dependentRequired").(*jsonObject); ok {
+			for _, key := range required.keys {
+				if !object.has(key) {
+					continue
+				}
+				names, _ := required.at(key).([]any)
+				for _, name := range names {
+					if dep, ok := name.(string); ok && !object.has(dep) {
+						val.add(pointer, fmt.Sprintf("'%s' property is required by '%s' property", dep, key))
+						break
+					}
+				}
+			}
+		}
+		if schemas, ok := obj.at("dependentSchemas").(*jsonObject); ok {
+			for _, key := range schemas.keys {
+				if object.has(key) {
+					if err := val.node(data, schemas.at(key), rootDoc, baseFile, pointer, depth+1); err != nil {
+						return err
+					}
+				}
+			}
+		}
 		// Declared properties in the order the schema lists them, then every other property.
 		properties, _ := obj.at("properties").(*jsonObject)
 		if properties != nil {
@@ -444,13 +563,33 @@ func (val *validation) node(data, schema, rootDoc any, baseFile, pointer string,
 				}
 			}
 		}
+		matched := make(map[string]bool)
+		if patterns, ok := obj.at("patternProperties").(*jsonObject); ok {
+			for _, source := range patterns.keys {
+				rx, err := state.pattern(source)
+				if err != nil {
+					return err
+				}
+				for _, key := range object.keys {
+					if err := state.tick(); err != nil {
+						return err
+					}
+					if rx.MatchString(key) {
+						matched[key] = true
+						if err := val.node(object.at(key), patterns.at(source), rootDoc, baseFile, appendPointer(pointer, key), depth+1); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
 		type extraProperty struct {
 			key   string
 			value any
 		}
 		var extra []extraProperty
 		for _, key := range object.keys {
-			if properties == nil || !properties.has(key) {
+			if !matched[key] && (properties == nil || !properties.has(key)) {
 				extra = append(extra, extraProperty{key: key, value: object.vals[key]})
 			}
 		}
@@ -489,11 +628,70 @@ func (val *validation) node(data, schema, rootDoc any, baseFile, pointer string,
 				}
 			}
 		}
-		if items, ok := obj.get("items"); ok {
-			for index, item := range array {
-				if err := val.node(item, items, rootDoc, baseFile, appendPointer(pointer, strconv.Itoa(index)), depth+1); err != nil {
+		prefix, _ := obj.at("prefixItems").([]any)
+		for index, item := range array {
+			rule, ok := obj.get("items")
+			if index < len(prefix) {
+				rule = prefix[index]
+			} else if !ok {
+				break
+			} else if rule == false {
+				val.add(pointer, "Array must be empty")
+				break
+			}
+			if err := val.node(item, rule, rootDoc, baseFile, appendPointer(pointer, strconv.Itoa(index)), depth+1); err != nil {
+				return err
+			}
+		}
+		if contains, ok := obj.get("contains"); ok {
+			min, hasMin := unsignedKeyword(obj, "minContains")
+			if !hasMin {
+				min = 1
+			}
+			max, hasMax := unsignedKeyword(obj, "maxContains")
+			var matches uint64
+			var failures []pointerMessage
+			for i, item := range array {
+				attempt := val.branch()
+				if err := attempt.node(item, contains, rootDoc, baseFile, appendPointer(pointer, strconv.Itoa(i)), depth+1); err != nil {
 					return err
 				}
+				if len(attempt.errors) == 0 {
+					matches++
+				} else if len(failures) < maxViolations {
+					failures = append(failures, attempt.errors...)
+				}
+			}
+			switch {
+			case hasMax && matches > max:
+				val.add(pointer, fmt.Sprintf("At most %d array items must match schema", max))
+			case uint64(len(array)) < min:
+				if min == 1 {
+					val.add(pointer, "Array must not be empty")
+				} else {
+					val.add(pointer, fmt.Sprintf("Array must have at least %d items", min))
+				}
+			case matches < min && min > 1:
+				val.add(pointer, fmt.Sprintf("At least %d array items must match schema", min))
+			case matches < min:
+				for _, failure := range failures {
+					val.add(failure.pointer, failure.message)
+				}
+			}
+		}
+	}
+	if condition, ok := obj.get("if"); ok {
+		attempt := val.branch()
+		if err := attempt.node(data, condition, rootDoc, baseFile, pointer, depth+1); err != nil {
+			return err
+		}
+		keyword := "then"
+		if len(attempt.errors) > 0 {
+			keyword = "else"
+		}
+		if branch, ok := obj.get(keyword); ok {
+			if err := val.node(data, branch, rootDoc, baseFile, pointer, depth+1); err != nil {
+				return err
 			}
 		}
 	}

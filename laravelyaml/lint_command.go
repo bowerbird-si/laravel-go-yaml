@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	laravel "go.laravel.com"
@@ -57,16 +58,27 @@ func (cmd *LintCommand) Flags(flags *flag.FlagSet) {
 	flags.StringVar(&cmd.format, "format", "", `The output format ("txt", "json", "github", "gitlab")`)
 	flags.Var(&cmd.excludes, "exclude", "Path(s) to exclude (repeatable)")
 	flags.BoolVar(&cmd.parseTags, "parse-tags", false, "Parse custom tags")
-	flags.BoolVar(&cmd.checkSchema, "check-schema", false, "Require JSON Schema validation when a schema is declared")
-	flags.BoolVar(&cmd.noCheckSchema, "no-check-schema", false, "Disable JSON Schema validation and check syntax only")
+	cmd.checkSchema, cmd.noCheckSchema = false, false
+	schemaFlag := func(current, opposite *bool) func(string) error {
+		return func(raw string) error {
+			enabled, err := strconv.ParseBool(raw)
+			if err != nil {
+				return err
+			}
+			*current = enabled
+			if enabled {
+				*opposite = false
+			}
+			return nil
+		}
+	}
+	flags.BoolFunc("check-schema", "Require JSON Schema validation when a schema is declared", schemaFlag(&cmd.checkSchema, &cmd.noCheckSchema))
+	flags.BoolFunc("no-check-schema", "Disable JSON Schema validation and check syntax only", schemaFlag(&cmd.noCheckSchema, &cmd.checkSchema))
 	flags.StringVar(&cmd.schema, "schema", "", "The JSON Schema file to validate all files against")
 }
 
 // Run executes the lint:yaml command against files, directories, or STDIN.
 func (cmd *LintCommand) Run(_ context.Context, c *console.Console) error {
-	if cmd.checkSchema && cmd.noCheckSchema {
-		return fmt.Errorf("%w: --check-schema and --no-check-schema cannot be used together", yaml.ErrInvalidArgument)
-	}
 	if cmd.schema != "" && cmd.noCheckSchema {
 		return fmt.Errorf(`%w: the "--schema" option cannot be used with "--no-check-schema"`, yaml.ErrInvalidArgument)
 	}

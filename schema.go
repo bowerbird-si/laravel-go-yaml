@@ -49,7 +49,7 @@ var (
 	reDocStartLine      = regexp.MustCompile(`^---(?:[ \t]|$)`)
 	reHeaderModeline    = regexp.MustCompile(`^#\s+(?:yaml-language-server\s*:|\$schema:)`)
 	reHeaderSchemaValue = regexp.MustCompile(`\$schema(?:=|:[^\S\r\n]*)(\S+)`)
-	reSeqItemLine       = regexp.MustCompile(`^\s*-(?:\s|$)`)
+	reSeqItemLine       = regexp.MustCompile(`^[\s\x0b]*-(?:[\s\x0b]|$)`)
 )
 
 // FileUriFromPath builds a "file://" URI from an absolute path using forward
@@ -272,8 +272,7 @@ func locateLineIn(lines []string, pointer string) int {
 }
 
 func locateMappingKey(lines []string, key string, start, end, indent int) ([4]int, bool) {
-	quoted := regexp.QuoteMeta(key)
-	pattern := regexp.MustCompile(`^\s*(?:"` + quoted + `"|'` + quoted + `'|` + quoted + `)\s*:(?:\s|$)`)
+	keys := []string{`"` + key + `"`, "'" + key + "'", key}
 	childIndent := -1
 
 	for i := start; i < end; i++ {
@@ -287,7 +286,7 @@ func locateMappingKey(lines []string, key string, start, end, indent int) ([4]in
 		if childIndent < 0 {
 			childIndent = lineIndent
 		}
-		if lineIndent == childIndent && pattern.MatchString(lines[i]) {
+		if lineIndent == childIndent && matchesMappingKey(lines[i], keys) {
 			return [4]int{i + 1, i + 1, endOfYAMLNode(lines, i+1, end, lineIndent, true), lineIndent}, true
 		}
 	}
@@ -365,4 +364,18 @@ func (UnsupportedSchemaValidator) IsSupported() bool { return false }
 // configured.
 func (UnsupportedSchemaValidator) Validate(_ any, _ string, _ string) ([]SchemaError, error) {
 	return nil, fmt.Errorf("%w: no JSON Schema validator is configured", ErrRuntime)
+}
+
+// PHP uses PCRE whitespace without Unicode mode.
+func matchesMappingKey(line string, keys []string) bool {
+	const space = " \t\r\n\v\f"
+	line = strings.TrimLeft(line, space)
+	for _, key := range keys {
+		if rest, ok := strings.CutPrefix(line, key); ok {
+			if tail, ok := strings.CutPrefix(strings.TrimLeft(rest, space), ":"); ok && (tail == "" || strings.IndexByte(space, tail[0]) >= 0) {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -181,3 +181,26 @@ func TestConfigValidation(t *testing.T) {
 		t.Fatalf("expected ErrInvalidArgument for path traversal filename, got %v", err)
 	}
 }
+
+func TestSchemaFlagOrder(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file.yaml")
+	if err := os.WriteFile(path, []byte("# $schema: missing.json\nname: example\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	app, err := laravel.New(laravel.Options{Packages: []laravel.Package{laravelyaml.New()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	for _, last := range []string{"--check-schema", "--no-check-schema"} {
+		first := "--check-schema"
+		if last == first {
+			first = "--no-check-schema"
+		}
+		var out bytes.Buffer
+		err := app.Call(context.Background(), console.New(nil, &out, &out), "lint:yaml", first, last, path)
+		if (err == nil) != (last == "--no-check-schema") || !strings.Contains(out.String(), "YAML files") {
+			t.Errorf("%s: %v %s", last, err, out.String())
+		}
+	}
+}

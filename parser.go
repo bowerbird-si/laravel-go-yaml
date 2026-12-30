@@ -4,7 +4,6 @@ package yaml
 
 import (
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"regexp"
@@ -186,21 +185,12 @@ func (p *Parser) ParseFile(filename string, flags Flag) (any, error) {
 	}
 	defer f.Close()
 
-	var data []byte
-	if p.cfg.maxInputBytes > 0 {
-		limited := io.LimitReader(f, p.cfg.maxInputBytes+1)
-		data, err = io.ReadAll(limited)
-		if err != nil {
-			return nil, NewParseError(fmt.Sprintf(`File "%s" cannot be read.`, filename), -1, "", "", false, err)
-		}
-		if int64(len(data)) > p.cfg.maxInputBytes {
-			return nil, NewParseError(fmt.Sprintf("YAML input size exceeds maximum allowed limit of %d bytes.", p.cfg.maxInputBytes), -1, "", filename, true, nil)
-		}
-	} else {
-		data, err = io.ReadAll(f)
-		if err != nil {
-			return nil, NewParseError(fmt.Sprintf(`File "%s" cannot be read.`, filename), -1, "", "", false, err)
-		}
+	data, err := readAtMost(f, p.cfg.maxInputBytes)
+	if err != nil {
+		return nil, NewParseError(fmt.Sprintf(`File "%s" cannot be read.`, filename), -1, "", "", false, err)
+	}
+	if oversized(data, p.cfg.maxInputBytes) {
+		return nil, NewParseError(fmt.Sprintf("YAML input size exceeds maximum allowed limit of %d bytes.", p.cfg.maxInputBytes), -1, "", filename, true, nil)
 	}
 
 	return p.parseWithFilename(string(data), flags, filename, true)
@@ -324,6 +314,7 @@ func (bp *blockParser) doParseCommon(rawValue string, isFromBlock bool, hasConte
 		return nil, nil
 	}
 
+	var charged int
 	var seqData []any
 	var mapData *Map
 	context := ""
@@ -880,27 +871,25 @@ func (bp *blockParser) doParseCommon(rawValue string, isFromBlock bool, hasConte
 			return nil, NewParseError("Unable to parse.", bp.getRealCurrentLineNb()+1, bp.currentLine, bp.filename, bp.hasFile, nil)
 		}
 
+		size := len(seqData)
+		if mapData != nil {
+			size = mapData.Len()
+		}
+		if err := bp.state.addNodes(int64(size-charged), bp.getRealCurrentLineNb()+1, bp.currentLine, bp.filename, bp.hasFile); err != nil {
+			return nil, err
+		}
+		charged = size
+
 		if !bp.moveToNextLine() {
 			break
 		}
 	}
 
 	var result any
-	var count int
-	if context == "sequence" {
-		count = len(seqData)
-		if count > 0 {
-			result = seqData
-		}
-	} else if context == "mapping" && mapData != nil {
-		count = mapData.Len()
-		if count > 0 {
-			result = mapData
-		}
-	}
-
-	if err := bp.state.addNodes(int64(count), bp.getRealCurrentLineNb()+1, bp.currentLine, bp.filename, bp.hasFile); err != nil {
-		return nil, err
+	if len(seqData) > 0 {
+		result = seqData
+	} else if mapData != nil && mapData.Len() > 0 {
+		result = mapData
 	}
 
 	if hasRootTag {

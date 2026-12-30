@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode/utf16"
 )
 
 // LintFormat selects the output format for FormatLintResults
@@ -302,7 +304,7 @@ func (l *Linter) LintReader(r io.Reader) (LintResult, error) {
 	}
 	data, err := readAtMost(r, l.parser.cfg.maxInputBytes)
 	if err != nil {
-		return LintResult{}, fmt.Errorf("%w: %v", ErrRuntime, err)
+		return LintResult{}, fmt.Errorf("%w: %w", ErrRuntime, err)
 	}
 	if oversized(data, l.parser.cfg.maxInputBytes) {
 		return notParsed("", oversizedInputStream(l.parser.cfg.maxInputBytes)), nil
@@ -390,7 +392,7 @@ func notParsed(file, message string) LintResult {
 
 // readAtMost reads up to limit+1 bytes when limit is positive, and everything when it is not.
 func readAtMost(r io.Reader, limit int64) ([]byte, error) {
-	if limit <= 0 {
+	if limit <= 0 || limit == math.MaxInt64 {
 		return io.ReadAll(r)
 	}
 	return io.ReadAll(io.LimitReader(r, limit+1))
@@ -497,8 +499,7 @@ func isLocalSchemaFile(schema string) bool {
 // "json", "github", or "gitlab") and returns the formatted string, the exit
 // code (0 if all valid, 1 if any invalid), and the error for an unknown format.
 //
-// The wording is PHP's. The text formats do not draw the console blocks of SymfonyStyle, the JSON
-// report keeps characters outside ASCII where PHP escapes them, and a GitLab fingerprint is a
+// The wording is PHP's. The text formats do not draw the console blocks of SymfonyStyle, and a GitLab fingerprint is a
 // 64-bit FNV-1a hash where PHP's is XXH3.
 func FormatLintResults(results []LintResult, format LintFormat, verbose bool, baseDir string) (string, int, error) {
 	switch format {
@@ -590,11 +591,11 @@ func formatLintTxt(results []LintResult, githubAnnotations, verbose bool, baseDi
 
 // jsonLintRow is one file in the JSON report, with PHP's keys in PHP's order.
 type jsonLintRow struct {
-	File    string          `json:"file"`
-	Line    *int            `json:"line,omitempty"`
-	Valid   bool            `json:"valid"`
-	Message *string         `json:"message,omitempty"`
-	Schema  json.RawMessage `json:"schema,omitempty"`
+	File    string   `json:"file"`
+	Line    *int     `json:"line,omitempty"`
+	Valid   bool     `json:"valid"`
+	Message *string  `json:"message,omitempty"`
+	Schema  **string `json:"schema,omitempty"`
 }
 
 // formatLintJSON is PHP's LintCommand::displayJson().
@@ -613,16 +614,13 @@ func formatLintJSON(results []LintResult) (string, error) {
 			}
 			row.Message = &message
 		}
-		if result.Schema != "" {
-			encoded, err := json.Marshal(result.Schema)
-			if err != nil {
-				return "", err
+		if result.Schema != "" || (result.schemaReported && result.Valid) {
+			// A checked file with no schema carries an explicit JSON null.
+			var schema *string
+			if result.Schema != "" {
+				schema = &result.Schema
 			}
-			row.Schema = encoded
-		} else if result.schemaReported && result.Valid {
-			// A file that passed the schema check names the schema it was checked against, as null
-			// when it had none.
-			row.Schema = json.RawMessage("null")
+			row.Schema = &schema
 		}
 		rows[i] = row
 	}
@@ -634,7 +632,7 @@ func formatLintJSON(results []LintResult) (string, error) {
 	if err := encoder.Encode(rows); err != nil {
 		return "", err
 	}
-	return out.String(), nil
+	return escapeLintJSON(out.String()), nil
 }
 
 // formatLintGitLab is PHP's LintCommand::displayGitlab().
@@ -679,7 +677,7 @@ func formatLintGitLab(results []LintResult) (string, error) {
 	if err := encoder.Encode(issues); err != nil {
 		return "", err
 	}
-	return out.String(), nil
+	return escapeLintJSON(out.String()), nil
 }
 
 // lintFingerprint identifies a finding across runs.
@@ -703,4 +701,27 @@ func escapeGitHubProperty(s string) string {
 
 func escapeGitHubData(s string) string {
 	return strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A").Replace(s)
+}
+
+func escapeLintJSON(text string) string {
+	var result strings.Builder
+	start := 0
+	for i, r := range text {
+		if r < 128 {
+			continue
+		}
+		result.WriteString(text[start:i])
+		if r > 0xffff {
+			high, low := utf16.EncodeRune(r)
+			fmt.Fprintf(&result, "\\u%04x\\u%04x", high, low)
+		} else {
+			fmt.Fprintf(&result, "\\u%04x", r)
+		}
+		start = i + len(string(r))
+	}
+	if start == 0 {
+		return text
+	}
+	result.WriteString(text[start:])
+	return result.String()
 }

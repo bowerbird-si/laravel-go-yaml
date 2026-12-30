@@ -49,9 +49,8 @@ A file or a stream is read up to the parser's input limit plus one byte. Anythin
 
 The exit code is 0 when every file is valid and 1 otherwise.
 
-Three things differ from PHP's output:
+Two things differ from PHP's output:
 
-- PHP escapes characters outside ASCII in JSON as `\uXXXX`; the port keeps them.
 - The text report keeps PHP's wording as plain lines, without the blocks SymfonyStyle draws around them.
 - A GitLab fingerprint is a 64-bit FNV-1a hash where PHP's is XXH3.
 
@@ -71,7 +70,7 @@ The shorter form `# $schema: ./schemas/service.json` is also supported. To opt a
 
 `yaml.LocalSchemaValidator` validates parsed YAML documents against local JSON Schema files using only the Go standard library. Its messages, and the order it reports them in, are those of the validator PHP's command uses, `opis/json-schema`.
 
-It checks `type`, `const`, `enum`, `minLength`, `maxLength`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `minItems`, `maxItems`, `uniqueItems`, `items`, `minProperties`, `maxProperties`, `required`, `properties`, `additionalProperties`, `$ref`, `allOf`, `anyOf`, `oneOf`, `not` and boolean schemas. It ignores every other keyword, `pattern`, `format` and `if` among them: a file that breaks one of them passes `lint:yaml` here, where PHP's `lint:yaml` fails it.
+It checks `type`, `const`, `enum`, `minLength`, `maxLength`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `minItems`, `maxItems`, `uniqueItems`, `items`, `minProperties`, `maxProperties`, `required`, `properties`, `additionalProperties`, `pattern`, `patternProperties`, `propertyNames`, `multipleOf`, `contains`, `minContains`, `maxContains`, `prefixItems`, `dependentRequired`, `dependentSchemas`, `if`, `then`, `else`, `$ref`, `allOf`, `anyOf`, `oneOf`, `not` and boolean schemas. It ignores every other keyword, `format` and `contentSchema` among them: a file that breaks one of them passes `lint:yaml` here, where PHP's `lint:yaml` fails it.
 
 - Rejects remote `http://` and `https://` schemas and `$ref` targets, and `file://` URIs that name another host.
 - Caps each schema file at `yaml.DefaultMaxSchemaBytes` (4 MiB).
@@ -98,8 +97,25 @@ Supported flags:
 - `--exclude` (repeatable path exclusion)
 - `--parse-tags` (enable custom `!tag` syntax)
 - `--check-schema` (fail when a declared schema cannot be loaded)
-- `--no-check-schema` (syntax check only; cannot be combined with `--check-schema` or `--schema`)
+- `--no-check-schema` (syntax check only, incompatible with `--schema` when it wins)
 - `--schema` (force one local JSON Schema file for every linted input)
 - `-v` (display valid files and schema provenance)
 
 A schema that cannot be loaded fails the file that declares it, not the whole run. Without `--check-schema`, a declared schema that is missing or remote is skipped and the file passes.
+
+## Checking the same files in both ports
+
+When both schema switches appear, the last one wins. For example, `--check-schema --no-check-schema`
+checks syntax only. A syntax error has no schema field, even when it occurs while reading dates as strings.
+JSON reports escape non-ASCII characters, including both halves of a UTF-16 surrogate pair.
+
+Use portable regular expressions for `pattern` and `patternProperties`. Go uses `regexp` and Rust
+uses `regex`. Unicode character classes can differ. Neither accepts lookaround or backreferences.
+Each validation accepts up to 64 distinct expressions of at most 512 bytes each. Go limits a compiled
+expression to 4,096 instructions and Rust limits it to 256 KiB. Unsupported expressions fail validation.
+
+The validator rejects malformed `type` and `multipleOf` values. It does not validate the whole
+schema against a meta-schema. Use `prefixItems` for tuple entries and `items` for the remaining
+entries. The legacy `additionalItems` keyword is ignored. For `format`, `contentEncoding`,
+`contentMediaType`, `contentSchema`, `unevaluatedItems` or `unevaluatedProperties`, run a separate
+validator that supports the schema's dialect. A directory reached twice in one walk is listed once.

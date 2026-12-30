@@ -2,6 +2,7 @@ package yaml_test
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -166,5 +167,125 @@ func TestLinterFormatsAndDirectoryWalk(t *testing.T) {
 	stdinRes, err := tagLinter.LintReader(strings.NewReader("hello: world\n"))
 	if err != nil || !stdinRes.Valid {
 		t.Fatalf("LintReader failed: %+v, %v", stdinRes, err)
+	}
+}
+
+func TestSchemaRules(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rule.json")
+	l, err := yaml.NewLinter(yaml.WithLintSchema(path), yaml.WithLintCheckSchema(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ input, rule, message string }{
+		{"abc", `{"pattern":"^a"}`, ""},
+		{"abc", `{"pattern":"^b"}`, "The string should match pattern: ^b"},
+		{"abc", `{"pattern":"["}`, "Invalid or unsupported schema pattern"},
+		{"a: 1", `{"patternProperties":{"^a":{"type":"string"}},"additionalProperties":false}`, "a: The data (integer) must match the type: string"},
+		{"a: test", `{"patternProperties":{"^a":{"type":"string"}},"additionalProperties":false}`, ""},
+		{"[a, 2]", `{"contains":{"type":"integer"},"minContains":2}`, "At least 2 array items must match schema"},
+		{"3", `{"multipleOf":2}`, "Number must be a multiple of 2"},
+		{"0.3", `{"multipleOf":0.1}`, ""},
+		{"1", `{"type":12}`, "type can only be a string or an array of string"},
+		{"1", `{"type":"bad"}`, "type contains invalid json type: bad"},
+		{"1", `{"multipleOf":0}`, "multipleOf must be greater than zero"},
+		{"a: 1", `{"propertyNames":{"minLength":2}}`, "Minimum string length is 2, found 1"},
+		{"a: 1", `{"dependentRequired":{"a":["b","c"]}}`, "'b' property is required by 'a' property"},
+		{"a: 1", `{"dependentSchemas":{"a":{"required":["b"]}}}`, "The required properties (b) are missing"},
+		{"2", `{"if":{"type":"integer"},"then":{"minimum":3}}`, "Number must be greater than or equal to 3"},
+		{"abc", `{"if":{"type":"integer"},"else":{"minLength":4}}`, "Minimum string length is 4"},
+		{"[1,2]", `{"contains":{"type":"string"}}`, "The data (integer) must match the type: string"},
+		{"[a,2]", `{"contains":{"type":"integer"}}`, ""},
+		{"[1,2]", `{"contains":{"type":"integer"},"maxContains":1}`, "At most 1 array items must match schema"},
+		{"[1,2]", `{"prefixItems":[{"type":"integer"}],"items":false}`, "Array must be empty"},
+		{"[1,a]", `{"prefixItems":[{"type":"integer"}],"items":{"type":"string"}}`, ""},
+		{"a: 1", `{"$ref":"#"}`, ""},
+	} {
+		if err := os.WriteFile(path, []byte(tc.rule), 0600); err != nil {
+			t.Fatal(err)
+		}
+		result := l.LintContent(tc.input, "test.yaml")
+		if result.Valid != (tc.message == "") || !strings.Contains(result.Message, tc.message) {
+			t.Errorf("%s on %s: %+v", tc.rule, tc.input, result)
+		}
+	}
+}
+
+func TestLintDetails(t *testing.T) {
+	if yaml.LocateLine("\u00a0name: a", "/name") != 0 || yaml.LocateLine("\vname: a", "/name") != 1 || yaml.LocateLine("\"a.b\": a", "/a.b") != 1 {
+		t.Error("expected literal key with PHP whitespace")
+	}
+	if yaml.NewFileHeaderSchemaResolver().Resolve("#yaml-language-server:$schema=x", "") != "" {
+		t.Error("expected a space after the comment marker")
+	}
+	report, _, err := yaml.FormatLintResults([]yaml.LintResult{{File: "é🌿\u2028", Valid: true}}, yaml.LintFormatJSON, false, "")
+	if err != nil || !strings.Contains(report, "\\u00e9\\ud83c\\udf3f\\u2028") {
+		t.Errorf("%q: %v", report, err)
+	}
+}
+
+func TestCollectionNodeAccounting(t *testing.T) {
+	p, err := yaml.NewParser(yaml.WithMaxNodes(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, input := range []string{"- a\n- b\n- c\n- [", "a: a\nb: b\nc: c\nd: [", "[1,2,3, *unknown]", "{a: 1, b: 2, c: 3, d: *unknown}"} {
+		if _, err := p.Parse(input, 0); err == nil || !strings.Contains(err.Error(), "Maximum number of nodes") {
+			t.Errorf("%q: %v", input, err)
+		}
+	}
+}
+
+func TestLintDirectoryAliasesOnce(t *testing.T) {
+	dir := t.TempDir()
+	folder := filepath.Join(dir, "first")
+	if err := os.Mkdir(folder, 0700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(folder, "file.yml")
+	if err := os.WriteFile(file, []byte("a: test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(folder, filepath.Join(dir, "second")); err != nil {
+		t.Skip(err)
+	}
+	l, err := yaml.NewLinter()
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := l.LintPaths(dir)
+	if err != nil || len(report) != 1 || filepath.Clean(report[0].File) != file {
+		t.Fatalf("%v %v", report, err)
+	}
+}
+
+func TestMaximumByteSetting(t *testing.T) {
+	dir := t.TempDir()
+	input := filepath.Join(dir, "value.yaml")
+	rule := filepath.Join(dir, "rule.json")
+	if err := os.WriteFile(input, []byte("example"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rule, []byte("{\"type\":\"string\"}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := yaml.NewParser(yaml.WithMaxInputBytes(math.MaxInt64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := p.ParseFile(input, 0)
+	if err != nil || v != "example" {
+		t.Fatalf("file: %v %v", v, err)
+	}
+	validator := yaml.NewLocalSchemaValidator(yaml.WithMaxSchemaBytes(math.MaxInt64))
+	if violations, err := validator.Validate(v, rule, ""); err != nil || len(violations) != 0 {
+		t.Fatalf("schema: %v %v", violations, err)
+	}
+	l, err := yaml.NewLinter(yaml.WithLintParserOptions(yaml.WithMaxInputBytes(math.MaxInt64)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result, err := l.LintReader(strings.NewReader("a: [")); err != nil || result.Valid {
+		t.Fatalf("reader: %v %v", result, err)
 	}
 }

@@ -3,6 +3,7 @@ package laravelyaml
 import (
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"os"
 	"strings"
@@ -96,10 +97,10 @@ func Download(filename string, input any, flags ...yaml.Flag) (*web.Response, er
 }
 
 func readBounded(r io.Reader, limit int64) ([]byte, error) {
-	if limit > 0 {
+	if limit > 0 && limit < math.MaxInt64 {
 		data, err := io.ReadAll(io.LimitReader(r, limit+1))
 		if err != nil {
-			return nil, fmt.Errorf("%w: read body: %v", yaml.ErrParse, err)
+			return nil, fmt.Errorf("%w: read body: %w", yaml.ErrParse, err)
 		}
 		if int64(len(data)) > limit {
 			return nil, yaml.NewParseError(fmt.Sprintf("YAML input size exceeds maximum allowed limit of %d bytes.", limit), -1, "", "", false, nil)
@@ -108,7 +109,7 @@ func readBounded(r io.Reader, limit int64) ([]byte, error) {
 	}
 	data, err := io.ReadAll(r)
 	if err != nil {
-		return nil, fmt.Errorf("%w: read body: %v", yaml.ErrParse, err)
+		return nil, fmt.Errorf("%w: read body: %w", yaml.ErrParse, err)
 	}
 	return data, nil
 }
